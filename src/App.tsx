@@ -68,6 +68,7 @@ const AdminLayoutPage = lazyWithRetry(() => import('./components/AdminLayoutPage
 const AdminDashboard = lazyWithRetry(() => import('./pages/admin/AdminDashboard').then(m => ({ default: m.AdminDashboard })));
 const AdminEvents = lazyWithRetry(() => import('./pages/admin/AdminEvents').then(m => ({ default: m.AdminEvents })));
 const AdminBookings = lazyWithRetry(() => import('./pages/admin/AdminBookings').then(m => ({ default: m.AdminBookings })));
+const AdminBatchTickets = lazyWithRetry(() => import('./pages/admin/AdminBatchTickets').then(m => ({ default: m.AdminBatchTickets })));
 const AdminSettings = lazyWithRetry(() => import('./pages/admin/AdminSettings').then(m => ({ default: m.AdminSettings })));
 const AdminSeatMapBuilder = lazyWithRetry(() => import('./pages/admin/AdminSeatMapBuilder').then(m => ({ default: m.AdminSeatMapBuilder })));
 const AdminCoupons = lazyWithRetry(() => import('./pages/admin/AdminCoupons').then(m => ({ default: m.AdminCoupons })));
@@ -423,6 +424,7 @@ export default function App() {
               <Route path="organizers" element={<AdminOrganizers />} />
               <Route path="seatmap" element={<AdminSeatMapBuilder />} />
               <Route path="bookings" element={<AdminBookings />} />
+              <Route path="batch-tickets" element={<AdminBatchTickets />} />
               <Route path="coupons" element={<AdminCoupons />} />
               <Route path="reports" element={<AdminReports />} />
               <Route path="reviews" element={<AdminReviews />} />

@@ -10715,6 +10715,336 @@ export async function createApp() {
     }
   });
 
+  // ─────────────────────── Batch ticket generation ───────────────────────
+  // Issues N unassigned passes for a single event tier in one request, e.g.
+  // "100 VIP passes" for printing/hand-out. No attendee details are required
+  // and nothing is sent over WhatsApp or e-mail — the operator downloads the
+  // generated list (CSV/Excel) from the Batch Tickets panel instead.
+  const BATCH_TICKET_MAX_QUANTITY = 500;
+
+  app.post(
+    "/api/admin/tickets/batches",
+    requireRole(["super_admin", "event_manager"]),
+    async (req: any, res) => {
+      const createdTicketIds: string[] = [];
+      const createdPassIds: string[] = [];
+      let inventoryDeducted = false;
+      let authToken: string | undefined;
+      let batchEventId = "";
+      let batchTierId = "";
+      let batchQuantity = 0;
+      try {
+        const { eventId, tierId, quantity, label } = req.body || {};
+        batchEventId = String(eventId || "");
+        batchTierId = String(tierId || "");
+        batchQuantity = Number(quantity);
+
+        if (!batchEventId || !batchTierId) {
+          return res.status(400).json({ success: false, error: "Event and ticket tier are required." });
+        }
+        if (!Number.isInteger(batchQuantity) || batchQuantity < 1 || batchQuantity > BATCH_TICKET_MAX_QUANTITY) {
+          return res.status(400).json({
+            success: false,
+            error: `Number of tickets must be between 1 and ${BATCH_TICKET_MAX_QUANTITY}.`,
+          });
+        }
+
+        authToken = (await getAdminAuthToken()) || req.user.idToken;
+        const event = (await rtdbGet(`events/${batchEventId}`, authToken)).data as any;
+        if (!event) return res.status(404).json({ success: false, error: "Event not found." });
+        const eventStatus = String(event.status || "published");
+        if (eventStatus === "cancelled" || eventStatus === "completed") {
+          return res.status(409).json({ success: false, error: `Event is ${eventStatus}. Batch tickets cannot be generated.` });
+        }
+
+        const tier = normalizeTiers(event.ticketTiers).find((t: any) => t.id === batchTierId);
+        if (!tier) return res.status(404).json({ success: false, error: "Ticket tier not found for this event." });
+
+        const remaining = Number(tier.remainingInventory ?? tier.totalInventory ?? 0);
+        if (remaining < batchQuantity) {
+          return res.status(409).json({
+            success: false,
+            error: `Not enough tickets remaining in ${tier.name || "this tier"}. Only ${remaining} left.`,
+          });
+        }
+
+        const inventory = await adjustInventoryTier(authToken, batchEventId, batchTierId, batchQuantity);
+        if (!inventory.success) {
+          return res.status(409).json({ success: false, error: inventory.error || "Could not reserve inventory for the batch." });
+        }
+        inventoryDeducted = true;
+
+        const batchId = `bat_${Date.now()}_${secureRandomHex(4)}`;
+        const eventTitle = event.title || "Live Event";
+        const tierName = tier.name || "General";
+        const unitPrice = Number(tier.price) || 0;
+        const venue = event.venue || "Live Venue";
+        const city = event.city || "";
+        const date = event.date || "";
+        const time = event.time || "";
+        const eventPoster =
+          event.posterUrl ||
+          "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?auto=format&fit=crop&q=80&w=800";
+        const mapsQuery = event.mapsUrl || event.eventGoogleMapsQuery || `${venue}, ${city}`;
+        const seatLabel = `${tierName}, General Floor`;
+        const appUrlBase = (process.env.APP_URL || process.env.VITE_APP_URL || "").trim().replace(/\/+$/, "");
+        const createdAt = new Date().toISOString();
+
+        // Human-readable, collision-free ticket numbers within this batch.
+        const usedNumbers = new Set<string>();
+        const nextTicketNumber = () => {
+          let candidate = "";
+          do {
+            candidate = `ASH-${crypto.randomInt(100000, 1000000)}`;
+          } while (usedNumbers.has(candidate));
+          usedNumbers.add(candidate);
+          return candidate;
+        };
+
+        const batchTickets: any[] = [];
+        const pendingWrites: { ticketId: string; passId: string; ticket: any; pass: any }[] = [];
+        for (let i = 0; i < batchQuantity; i++) {
+          const ticketId = `tkt_${Date.now()}_${secureRandomHex(8)}`;
+          const ticketNumber = nextTicketNumber();
+          const passId = crypto.randomBytes(24).toString("base64url");
+          const passSig = signHmac(`${passId}|${ticketId}`).substring(0, 16);
+          const passSlug = { id: passId, sig: passSig, createdAt: Date.now() };
+
+          const qrPayload = `${ticketId}|${batchEventId}|${seatLabel}|${ticketId}|${createdAt}`;
+          const qrSig = signHmac(qrPayload).substring(0, 16);
+          const qrCodeValue = `ASH_PASS.${Buffer.from(qrPayload).toString("base64url")}.${qrSig}`;
+
+          const passUrl = appUrlBase ? `${appUrlBase}/pass/${passId}/${passSig}` : `/pass/${passId}/${passSig}`;
+
+          const ticket = {
+            id: ticketId,
+            ticketNumber,
+            eventId: batchEventId,
+            orderId: batchId,
+            batchId,
+            eventTitle,
+            eventPoster,
+            venue,
+            city,
+            date,
+            time,
+            tierId: batchTierId,
+            tierName,
+            price: unitPrice,
+            quantity: 1,
+            totalPaid: 0,
+            discount: 0,
+            seatNumber: seatLabel,
+            selectedSeats: [],
+            attendeeName: "",
+            attendeeEmail: "",
+            attendeePhone: "",
+            qrCodeValue,
+            passSlug,
+            passUrl,
+            eventGoogleMapsQuery: mapsQuery,
+            passType: "entry",
+            paymentStatus: "paid",
+            paymentMethod: "batch_generation",
+            status: "valid",
+            source: "admin_batch",
+            isBatchTicket: true,
+            purchasedAt: createdAt,
+            ownerId: null,
+            issuedByAdminId: req.user.uid,
+            issuedByAdminEmail: req.user.email || "",
+          };
+
+          createdTicketIds.push(ticketId);
+          createdPassIds.push(passId);
+          pendingWrites.push({
+            ticketId,
+            passId,
+            ticket,
+            pass: {
+              ticketId,
+              batchId,
+              signature: passSig,
+              ticketNumber,
+              eventTitle,
+              eventPoster,
+              venue,
+              city,
+              date,
+              time,
+              tierName,
+              quantity: 1,
+              seatNumber: seatLabel,
+              attendeeName: "Batch pass",
+              qrCodeValue,
+              status: "valid",
+              passType: "entry",
+              paymentStatus: "paid",
+              amountDue: 0,
+              redeemedAt: null,
+              redeemedBy: null,
+              createdAt: Date.now(),
+              openCount: 0,
+              eventGoogleMapsQuery: mapsQuery,
+            },
+          });
+
+          batchTickets.push({
+            id: ticketId,
+            ticketNumber,
+            tierId: batchTierId,
+            tierName,
+            eventId: batchEventId,
+            eventTitle,
+            price: unitPrice,
+            passUrl,
+            qrCodeValue,
+            status: "valid",
+            createdAt,
+          });
+        }
+
+        // Write in bounded parallel chunks: a 100-ticket batch is 200 RTDB
+        // writes, and a serial loop risks the serverless request timing out.
+        const WRITE_CHUNK_SIZE = 20;
+        for (let offset = 0; offset < pendingWrites.length; offset += WRITE_CHUNK_SIZE) {
+          const chunk = pendingWrites.slice(offset, offset + WRITE_CHUNK_SIZE);
+          await Promise.all(
+            chunk.flatMap(({ ticketId, passId, ticket, pass }) => [
+              rtdbSet(`tickets/${ticketId}`, ticket, authToken),
+              rtdbSet(`passes/${passId}`, pass, authToken),
+            ])
+          );
+        }
+
+        const batch = {
+          batchId,
+          label: String(label || "").slice(0, 80) || `${tierName} × ${batchQuantity}`,
+          eventId: batchEventId,
+          eventTitle,
+          tierId: batchTierId,
+          tierName,
+          unitPrice,
+          quantity: batchQuantity,
+          ticketIds: createdTicketIds,
+          tickets: batchTickets,
+          createdBy: req.user.uid,
+          createdByEmail: req.user.email || "",
+          createdAt,
+          status: "active",
+        };
+        await rtdbSet(`ticket_batches/${batchId}`, batch, authToken);
+
+        console.log(`[BATCH TICKETS] ${batchId}: ${batchQuantity} × ${tierName} for ${eventTitle} by ${req.user.email || req.user.uid}`);
+        return res.status(201).json({ success: true, batch });
+      } catch (err: any) {
+        // Roll back everything this request wrote so a failed batch never leaves
+        // orphan tickets or permanently consumed inventory.
+        if (authToken) {
+          for (const ticketId of createdTicketIds) {
+            await rtdbDelete(`tickets/${ticketId}`, authToken).catch(() => { });
+          }
+          for (const passId of createdPassIds) {
+            await rtdbDelete(`passes/${passId}`, authToken).catch(() => { });
+          }
+          if (inventoryDeducted && batchEventId && batchTierId && batchQuantity > 0) {
+            await adjustInventoryTier(authToken, batchEventId, batchTierId, -batchQuantity).catch(() => { });
+          }
+        }
+        console.error("[BATCH TICKETS ERROR]", err?.message || err);
+        return res.status(500).json({ success: false, error: err?.message || "Could not generate the ticket batch." });
+      }
+    }
+  );
+
+  app.get(
+    "/api/admin/tickets/batches",
+    requireRole(["super_admin", "event_manager"]),
+    async (req: any, res) => {
+      try {
+        const authToken = (await getAdminAuthToken()) || req.user.idToken;
+        const snap = await rtdbGet("ticket_batches", authToken);
+        const eventFilter = String(req.query?.eventId || "");
+        const batches = Object.values((snap.data || {}) as Record<string, any>)
+          .filter((batch) => batch && (!eventFilter || batch.eventId === eventFilter))
+          .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))
+          .slice(0, 200);
+        return res.json({ success: true, batches });
+      } catch (err: any) {
+        console.error("[BATCH LIST ERROR]", err?.message || err);
+        return res.status(500).json({ success: false, error: "Could not load ticket batches." });
+      }
+    }
+  );
+
+  app.delete(
+    "/api/admin/tickets/batches/:batchId",
+    requireRole(["super_admin", "event_manager"]),
+    async (req: any, res) => {
+      try {
+        const authToken = (await getAdminAuthToken()) || req.user.idToken;
+        const batchId = String(req.params.batchId || "");
+        const batch = (await rtdbGet(`ticket_batches/${batchId}`, authToken)).data as any;
+        if (!batch) return res.status(404).json({ success: false, error: "Batch not found." });
+        if (batch.status === "deleted") {
+          return res.json({ success: true, alreadyDeleted: true, deleted: 0 });
+        }
+
+        const ticketIds: string[] = Array.isArray(batch.ticketIds) ? batch.ticketIds : [];
+
+        // Never delete a batch containing tickets that were already scanned —
+        // the gate history must stay intact.
+        const usedTickets: string[] = [];
+        const passIdsByTicket = new Map<string, string>();
+        for (const ticketId of ticketIds) {
+          const ticket = (await rtdbGet(`tickets/${ticketId}`, authToken)).data as any;
+          if (!ticket) continue;
+          if (ticket.passSlug?.id) passIdsByTicket.set(ticketId, String(ticket.passSlug.id));
+          if (ticket.status && ticket.status !== "valid" && ticket.status !== "deleted") {
+            usedTickets.push(ticket.ticketNumber || ticketId);
+          }
+        }
+        if (usedTickets.length > 0) {
+          return res.status(409).json({
+            success: false,
+            error: `${usedTickets.length} ticket(s) in this batch have already been used or cancelled and cannot be deleted.`,
+            usedTickets: usedTickets.slice(0, 20),
+          });
+        }
+
+        const deletedAt = new Date().toISOString();
+        for (const ticketId of ticketIds) {
+          await rtdbUpdate(`tickets/${ticketId}`, {
+            status: "deleted",
+            deletedAt,
+            deletedBy: req.user.uid,
+            deletedWithBatch: batchId,
+          }, authToken).catch(() => { });
+          const passId = passIdsByTicket.get(ticketId);
+          if (passId) await rtdbDelete(`passes/${passId}`, authToken).catch(() => { });
+        }
+
+        const restored = await adjustInventoryTier(authToken, batch.eventId, batch.tierId, -Number(batch.quantity || 0));
+        if (!restored.success) {
+          console.warn(`[BATCH DELETE] Inventory restore failed for ${batchId}: ${restored.error}`);
+        }
+
+        await rtdbUpdate(`ticket_batches/${batchId}`, {
+          status: "deleted",
+          deletedAt,
+          deletedBy: req.user.uid,
+          deletedByEmail: req.user.email || "",
+        }, authToken);
+
+        console.log(`[BATCH TICKETS] Deleted batch ${batchId} (${ticketIds.length} tickets) by ${req.user.email || req.user.uid}`);
+        return res.json({ success: true, deleted: ticketIds.length, inventoryRestored: restored.success });
+      } catch (err: any) {
+        console.error("[BATCH DELETE ERROR]", err?.message || err);
+        return res.status(500).json({ success: false, error: err?.message || "Could not delete the batch." });
+      }
+    }
+  );
+
   // Admin attendee-panel deletion: hide the ticket from active views while
   // preserving the order, payment, and audit history for financial records.
   app.delete("/api/admin/tickets/:ticketId", requireRole(["event_manager", "super_admin"]), async (req: any, res) => {
