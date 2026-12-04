@@ -328,26 +328,134 @@ export async function refundPhonePeOrder(params: {
 /**
  * Verify webhook payload integrity if SHA256 header / signature is present.
  *
- * PhonePe v2 may use a dedicated webhook signing secret that differs from the
- * OAuth CLIENT_SECRET.  Set PHONEPE_WEBHOOK_SECRET in your environment to use
- * the correct key; falls back to CLIENT_SECRET for deployments that haven't
- * set the new variable yet so existing behaviour is preserved.
+ * PhonePe signs callbacks with a dedicated webhook key, a webhook
+ * username/password pair, or the OAuth client secret depending on how the
+ * webhook was configured. All three schemes are checked below.
  */
-export function verifyPhonePeWebhookSignature(rawBody: string | Buffer, signature?: string): boolean {
-  // SECURITY: fail-closed when signature or signing secret is missing.
-  // A missing secret means we cannot verify — do NOT treat as valid.
-  const webhookSecret = (process.env.PHONEPE_WEBHOOK_SECRET || "").trim() || CLIENT_SECRET;
-  if (!signature || !webhookSecret) return false;
+function timingSafeStringEqual(expected: string, provided: string): boolean {
   try {
-    const expected = crypto.createHmac("sha256", webhookSecret).update(rawBody).digest("hex");
-    // timingSafeEqual requires equal-length buffers.
     const expectedBuf = Buffer.from(expected);
-    const signatureBuf = Buffer.from(signature);
+    const signatureBuf = Buffer.from(provided);
+    // timingSafeEqual requires equal-length buffers.
     if (expectedBuf.length !== signatureBuf.length) return false;
     return crypto.timingSafeEqual(expectedBuf, signatureBuf);
   } catch {
     return false;
   }
+}
+
+/**
+ * Verify an incoming PhonePe webhook/callback request.
+ *
+ * PhonePe has shipped several signing schemes over time, so every supported one
+ * is accepted (all are fail-closed — a missing signature is always rejected):
+ *
+ *  1. Webhook checksum: HMAC-SHA256 of the raw body with the merchant's
+ *     webhook "Checksum Secret Key", sent in `phonepe-checksum-signature`
+ *     (hex or base64).
+ *  2. Standard-checkout S2S callback: the `authorization` header carries
+ *     SHA256("{webhook username}:{webhook password}").
+ *  3. Legacy deployments: HMAC-SHA256 of the raw body with the OAuth client
+ *     secret (sent in `x-verify` / `authorization`).
+ */
+export function verifyPhonePeWebhookRequest(
+  rawBody: string | Buffer,
+  headers: Record<string, any>
+): { ok: boolean; reason?: string } {
+  const readHeader = (name: string): string => {
+    const target = name.toLowerCase();
+    for (const [key, value] of Object.entries(headers || {})) {
+      if (key.toLowerCase() !== target) continue;
+      if (Array.isArray(value)) return value.length > 0 ? String(value[0]).trim() : "";
+      return value ? String(value).trim() : "";
+    }
+    return "";
+  };
+
+  const signature =
+    readHeader("phonepe-checksum-signature") ||
+    readHeader("x-verify") ||
+    readHeader("authorization");
+  if (!signature) return { ok: false, reason: "missing-signature" };
+
+  const checksumSecret = (process.env.PHONEPE_WEBHOOK_SECRET || "").trim();
+  const username = (process.env.PHONEPE_WEBHOOK_USERNAME || "").trim();
+  const password = (process.env.PHONEPE_WEBHOOK_PASSWORD || "").trim();
+
+  // 1. Webhook checksum (HMAC-SHA256 of the raw body, hex or base64).
+  if (checksumSecret) {
+    const digest = crypto.createHmac("sha256", checksumSecret).update(rawBody).digest();
+    if (timingSafeStringEqual(digest.toString("hex"), signature)) return { ok: true };
+    if (timingSafeStringEqual(digest.toString("base64"), signature)) return { ok: true };
+  }
+
+  // 2. Standard-checkout S2S callback: sha256(username:password).
+  if (username && password) {
+    const expected = crypto.createHash("sha256").update(`${username}:${password}`).digest("hex");
+    if (timingSafeStringEqual(expected, signature)) return { ok: true };
+  }
+
+  // 3. Legacy: HMAC-SHA256 of the raw body with the OAuth client secret.
+  if (!checksumSecret && CLIENT_SECRET) {
+    const expected = crypto.createHmac("sha256", CLIENT_SECRET).update(rawBody).digest("hex");
+    if (timingSafeStringEqual(expected, signature)) return { ok: true };
+  }
+
+  return { ok: false, reason: "signature-mismatch" };
+}
+
+/** True for the PhonePe states that mean money has been captured. */
+export function isPhonePePaidState(state?: string | null): boolean {
+  const normalized = String(state || "").toUpperCase();
+  return normalized === "COMPLETED" || normalized === "SUCCESS" || normalized === "PAYMENT_SUCCESS";
+}
+
+export interface PhonePeWebhookEvent {
+  merchantOrderId: string;
+  state: string;
+  amountMinor?: number;
+  transactionId: string;
+}
+
+/**
+ * Normalise a PhonePe callback into a single shape.
+ *
+ * PhonePe Standard Checkout v2 sends:
+ *   { "event": "checkout.order.completed",
+ *     "payload": { "orderId", "merchantOrderId", "state", "amount", ... } }
+ * while older/alternate integrations send the order object at the top level or
+ * under `data`. All three are supported.
+ */
+export function parsePhonePeWebhook(envelope: any): PhonePeWebhookEvent {
+  const eventType = String(envelope?.event || envelope?.type || "").toLowerCase();
+  const data =
+    envelope?.payload && typeof envelope.payload === "object"
+      ? envelope.payload
+      : envelope?.data && typeof envelope.data === "object"
+        ? envelope.data
+        : envelope && typeof envelope === "object"
+          ? envelope
+          : {};
+
+  const merchantOrderId = String(
+    data?.merchantOrderId || data?.originalMerchantOrderId || data?.merchantTransactionId || ""
+  );
+  const rawState = String(data?.state || data?.status || data?.code || "").toUpperCase();
+  const state =
+    rawState ||
+    (eventType.includes("completed") || eventType.includes("success") ? "COMPLETED" : "");
+
+  const paymentDetails = Array.isArray(data?.paymentDetails) ? data.paymentDetails[0] : data?.paymentDetails;
+  const amount = Number(data?.amount);
+
+  return {
+    merchantOrderId,
+    state,
+    ...(Number.isFinite(amount) && amount > 0 ? { amountMinor: amount } : {}),
+    transactionId: String(
+      data?.transactionId || paymentDetails?.transactionId || data?.orderId || merchantOrderId
+    ),
+  };
 }
 
 export { CLIENT_ID, CLIENT_SECRET, PHONEPE_ENV };

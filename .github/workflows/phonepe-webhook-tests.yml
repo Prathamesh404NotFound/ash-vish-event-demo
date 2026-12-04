@@ -1,0 +1,34 @@
+# phonepe-webhook-tests.yml
+# Regression guard for the PhonePe webhook parser and signature verification.
+# A previous parser read `payload.data` instead of PhonePe's `payload`, which
+# silently ignored every callback: paid orders were never fulfilled when the
+# customer's browser did not return to the site, and no WhatsApp pass was sent.
+name: PhonePe Webhook Tests
+
+on:
+  push:
+    branches: [main, fix/**]
+  pull_request:
+    branches: [main]
+
+jobs:
+  webhook-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run PhonePe webhook regression tests
+        run: pnpm exec tsx scripts/test-phonepe-webhook.ts

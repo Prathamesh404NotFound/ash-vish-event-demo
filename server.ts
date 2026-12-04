@@ -16,7 +16,9 @@ import {
   createPhonePeOrder,
   fetchPhonePeOrderStatus,
   refundPhonePeOrder,
-  verifyPhonePeWebhookSignature,
+  verifyPhonePeWebhookRequest,
+  parsePhonePeWebhook,
+  isPhonePePaidState,
   CLIENT_ID as phonepeClientId,
 } from "./src/lib/payment/phonepe.js";
 
@@ -461,6 +463,118 @@ async function dispatchWhatsAppConfirmation(
   }
 }
 
+
+/**
+ * Durable WhatsApp retry queue.
+ *
+ * Ticket confirmation used to be a single best-effort send racing an 8 s
+ * timeout; any transient provider error (429/5xx/timeout) lost the message
+ * permanently and the customer never received the pass. Every failed dispatch
+ * now lands in `whatsapp_retry_queue/{ticketId}` and is retried with
+ * exponential backoff until it succeeds or the attempt budget is exhausted.
+ */
+const WHATSAPP_RETRY_MAX_ATTEMPTS = 8;
+const WHATSAPP_RETRY_FIRST_DELAY_MS = 2 * 60 * 1000;
+
+async function enqueueWhatsAppRetry(params: {
+  ticketId: string;
+  phone: string;
+  eventId?: string;
+  bookingId?: string;
+  reason?: string;
+  token?: string;
+}): Promise<void> {
+  if (!params.ticketId) return;
+  const token = params.token || (await getAdminAuthToken().catch(() => undefined));
+  if (!token) return;
+  const now = Date.now();
+  await rtdbUpdate(`whatsapp_retry_queue/${params.ticketId}`, {
+    ticketId: params.ticketId,
+    phone: params.phone,
+    eventId: params.eventId || null,
+    bookingId: params.bookingId || null,
+    attempts: 0,
+    status: "pending",
+    createdAt: new Date(now).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+    nextAttemptAt: now + WHATSAPP_RETRY_FIRST_DELAY_MS,
+    lastError: params.reason ? String(params.reason).slice(0, 500) : null,
+  }, token);
+  console.warn(`[WHATSAPP QUEUE] Queued retry for ticket ${params.ticketId}: ${params.reason || "dispatch failed"}`);
+}
+
+async function processWhatsAppRetryQueue(limit = 10): Promise<{ checked: number; sent: number; failed: number; skipped: number }> {
+  const summary = { checked: 0, sent: 0, failed: 0, skipped: 0 };
+  const token = await getAdminAuthToken().catch(() => undefined);
+  if (!token) return summary;
+
+  const snap = await rtdbGet("whatsapp_retry_queue", token).catch(() => ({ data: null }));
+  const entries = (snap.data || {}) as Record<string, any>;
+  const now = Date.now();
+  const due = Object.entries(entries)
+    .filter(([, entry]) => entry && entry.status !== "failed")
+    .filter(([, entry]) => Number(entry.nextAttemptAt || 0) <= now)
+    .slice(0, limit);
+
+  for (const [ticketId, entry] of due) {
+    summary.checked++;
+    try {
+      const ticket = (await rtdbGet(`tickets/${ticketId}`, token)).data as any;
+      if (!ticket) {
+        await rtdbDelete(`whatsapp_retry_queue/${ticketId}`, token).catch(() => { });
+        summary.skipped++;
+        continue;
+      }
+      if (ticket.whatsappConfirmationSent === true) {
+        await rtdbDelete(`whatsapp_retry_queue/${ticketId}`, token).catch(() => { });
+        summary.skipped++;
+        continue;
+      }
+      const phone = entry.phone || ticket.attendeePhone;
+      if (!phone || String(phone).replace(/\D/g, "").length < 10) {
+        await rtdbUpdate(`whatsapp_retry_queue/${ticketId}`, {
+          status: "failed",
+          lastError: "INVALID_PHONE",
+          updatedAt: new Date().toISOString(),
+        }, token).catch(() => { });
+        summary.failed++;
+        continue;
+      }
+
+      const res = await dispatchWhatsAppConfirmation(
+        ticket,
+        phone,
+        entry.eventId || ticket.eventId,
+        entry.bookingId || ticket.bookingId,
+        token
+      );
+
+      if (res.success) {
+        await rtdbDelete(`whatsapp_retry_queue/${ticketId}`, token).catch(() => { });
+        summary.sent++;
+        console.log(`[WHATSAPP QUEUE] Delivered ticket ${ticketId} on retry ${Number(entry.attempts || 0) + 1}`);
+        continue;
+      }
+
+      const attempts = Number(entry.attempts || 0) + 1;
+      const exhausted = attempts >= WHATSAPP_RETRY_MAX_ATTEMPTS;
+      await rtdbUpdate(`whatsapp_retry_queue/${ticketId}`, {
+        attempts,
+        status: exhausted ? "failed" : "pending",
+        updatedAt: new Date().toISOString(),
+        nextAttemptAt: exhausted ? 0 : now + Math.min(60 * 60 * 1000, WHATSAPP_RETRY_FIRST_DELAY_MS * Math.pow(2, attempts)),
+        lastError: res.error?.message || (typeof res.error === "string" ? res.error : JSON.stringify(res.error || "unknown")),
+      }, token).catch(() => { });
+      summary.failed++;
+      if (exhausted) console.error(`[WHATSAPP QUEUE] Giving up on ticket ${ticketId} after ${attempts} attempts`);
+    } catch (err: any) {
+      summary.failed++;
+      console.error(`[WHATSAPP QUEUE] Retry error for ticket ${ticketId}:`, err?.message || err);
+    }
+  }
+
+  return summary;
+}
 
 async function sendMail(options: { to: string; subject: string; text: string; html?: string }): Promise<{ ok: boolean; mode: "smtp" | "no-mail"; error?: string }> {
   if (!isSmtpConfigured()) {
@@ -1701,6 +1815,8 @@ async function finalizeBookingServerSide(
   let ticketId = "";
   let ticketNum = "";
   let bookingId = "";
+  // Hoisted so the catch block can roll back a partially written pass.
+  let passId = "";
   let newTicket: any = null;
   let newBookingRecord: any = null;
   let tierName = "General";
@@ -2066,7 +2182,7 @@ async function finalizeBookingServerSide(
       const qrCodeValue = `${isDeferred ? 'ASH_RES' : 'ASH_PASS'}.${Buffer.from(qrPayload).toString('base64url')}.${qrSig}`;
 
       // Consolidated pass slug (one per booking)
-      const passId = crypto.randomBytes(24).toString('base64url');
+      passId = crypto.randomBytes(24).toString('base64url');
       const passSig = signHmac(`${passId}|${ticketId}`).substring(0, 16);
       const passSlug = { id: passId, sig: passSig, createdAt: Date.now() };
 
@@ -2251,7 +2367,7 @@ async function finalizeBookingServerSide(
       const signedQrToken = `${isDeferred ? 'ASH_RES' : 'ASH_PASS'}.${Buffer.from(tokenPayload).toString('base64url')}.${tokenSig}`;
 
       // Generate secure opaque pass slug
-      const passId = crypto.randomBytes(24).toString('base64url');
+      passId = crypto.randomBytes(24).toString('base64url');
       const passSig = signHmac(`${passId}|${ticketId}`).substring(0, 16);
       const passSlug = { id: passId, sig: passSig, createdAt: Date.now() };
 
@@ -2453,13 +2569,28 @@ async function finalizeBookingServerSide(
     // before the HTTP message is sent, while never blocking the booking if the provider delays.
     const targetPhone = newTicket?.attendeePhone || customerDetails?.phone || pendingOrder?.customerDetails?.phone;
     if (newTicket && targetPhone && targetPhone.replace(/\D/g, '').length >= 10) {
+      let waResult: any = null;
+      let waError: any = null;
       try {
-        await Promise.race([
+        waResult = await Promise.race([
           dispatchWhatsAppConfirmation(newTicket, targetPhone, eventId, bookingId, authToken),
           new Promise((_, reject) => setTimeout(() => reject(new Error('WhatsApp confirmation timeout')), 8000))
         ]);
       } catch (waErr: any) {
+        waError = waErr;
         console.warn("[WHATSAPP] Post-booking dispatch non-blocking error:", waErr?.message || waErr);
+      }
+      // Never drop a failed/timed-out confirmation: queue it for automatic
+      // retry so the customer still receives the pass without staff action.
+      if (!waResult?.success) {
+        await enqueueWhatsAppRetry({
+          ticketId: newTicket.id,
+          phone: targetPhone,
+          eventId,
+          bookingId,
+          reason: waError?.message || waResult?.error?.message || (typeof waResult?.error === 'string' ? waResult.error : JSON.stringify(waResult?.error || 'unknown')),
+          token: authToken,
+        }).catch((qErr: any) => console.error("[WHATSAPP] Could not queue retry:", qErr?.message || qErr));
       }
     }
 
@@ -2475,6 +2606,22 @@ async function finalizeBookingServerSide(
       } else {
         await restoreInventoryTier(authToken, eventId, tierId, quantity).catch(() => { });
       }
+    }
+    // Partial-write rollback: if the ticket/pass/booking records were written but
+    // fulfillment did not complete (e.g. a database write failed midway), remove
+    // them so a payment that gets refunded cannot leave a usable pass behind and
+    // block the retry/reconciliation path.
+    const cleanupOwnerId = pendingOrder?.userId;
+    if (ticketId) {
+      await rtdbDelete(`tickets/${ticketId}`, authToken).catch(() => { });
+      if (cleanupOwnerId) await rtdbDelete(`users/${cleanupOwnerId}/tickets/${ticketId}`, authToken).catch(() => { });
+    }
+    if (bookingId) {
+      await rtdbDelete(`bookings/${bookingId}`, authToken).catch(() => { });
+      if (cleanupOwnerId) await rtdbDelete(`users/${cleanupOwnerId}/bookings/${bookingId}`, authToken).catch(() => { });
+    }
+    if (passId) {
+      await rtdbDelete(`passes/${passId}`, authToken).catch(() => { });
     }
     await rtdbDelete(`processed_orders/${orderId}`, authToken).catch(() => { });
     console.error("Error finalizing booking server side:", err);
@@ -2509,6 +2656,117 @@ async function sweepExpiredHolds() {
   } catch (err: any) {
     console.error("[SWEEPER ERROR] Failed to sweep expired holds:", err.message);
   }
+}
+
+// ============================================================
+// Payment reconciliation safety net
+// ============================================================
+
+const PENDING_ORDER_RECONCILE_MIN_AGE_MS = 2 * 60 * 1000;   // let the browser callback win first
+const PENDING_ORDER_RECONCILE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const PENDING_ORDER_RECONCILE_RETRY_AFTER_MS = 5 * 60 * 1000;
+const PENDING_ORDER_RECONCILE_MAX_ATTEMPTS = 12;
+
+/**
+ * Reconcile paid-but-unfulfilled PhonePe orders.
+ *
+ * Fulfillment used to depend entirely on the customer's browser coming back to
+ * /payment/phonepe/return and the verify-payment call succeeding. If the tab was
+ * closed, the request failed, or the webhook was not accepted, the money was
+ * captured but no ticket/booking was ever written and no WhatsApp pass went out.
+ *
+ * This worker asks PhonePe directly for the status of every stale pending order
+ * and finalizes the ones that are actually COMPLETED. It is idempotent: it skips
+ * orders already recorded in processed_orders, and finalizeBookingServerSide has
+ * its own atomic lock, so it can safely race the browser callback and the webhook.
+ */
+async function reconcilePendingPhonePeOrders(
+  options: { minAgeMs?: number; maxAgeMs?: number; limit?: number } = {}
+): Promise<{ checked: number; fulfilled: number; failed: number; skipped: number; errors: number }> {
+  const summary = { checked: 0, fulfilled: 0, failed: 0, skipped: 0, errors: 0 };
+  if (!isPhonePeConfigured().available) return summary;
+
+  const authToken = await getAdminAuthToken().catch(() => undefined);
+  if (!authToken) return summary;
+
+  const minAgeMs = options.minAgeMs ?? PENDING_ORDER_RECONCILE_MIN_AGE_MS;
+  const maxAgeMs = options.maxAgeMs ?? PENDING_ORDER_RECONCILE_MAX_AGE_MS;
+  const limit = options.limit ?? 20;
+
+  const snap = await rtdbGet("pending_orders", authToken).catch(() => ({ data: null }));
+  const allPending = (snap.data || {}) as Record<string, any>;
+  const now = Date.now();
+
+  const candidates = Object.entries(allPending)
+    .filter(([, order]) => order && String(order.paymentMethod || "") === "phonepe" && (order.merchantOrderId || order.phonepeMerchantOrderId))
+    .filter(([, order]) => {
+      const createdAt = Number(order.createdAt) || 0;
+      if (!createdAt) return false;
+      const age = now - createdAt;
+      if (age < minAgeMs || age > maxAgeMs) return false;
+      // Back off between attempts so a stuck order is not polled every tick.
+      const lastAttempt = Number(order.lastReconciledAt) || 0;
+      if (lastAttempt && now - lastAttempt < PENDING_ORDER_RECONCILE_RETRY_AFTER_MS) return false;
+      if ((Number(order.reconcileAttempts) || 0) >= PENDING_ORDER_RECONCILE_MAX_ATTEMPTS) return false;
+      return true;
+    })
+    .sort((a, b) => (Number(a[1].createdAt) || 0) - (Number(b[1].createdAt) || 0))
+    .slice(0, limit);
+
+  for (const [orderId, order] of candidates) {
+    summary.checked++;
+    try {
+      // If another path already fulfilled the order, just stop tracking it.
+      const processed = (await rtdbGet(`processed_orders/${orderId}`, authToken)).data;
+      if (processed && (processed.status === "processed" || processed.ticket)) {
+        await rtdbDelete(`pending_orders/${orderId}`, authToken).catch(() => { });
+        summary.skipped++;
+        continue;
+      }
+      if (processed?.status === "processing") {
+        summary.skipped++;
+        continue;
+      }
+
+      const merchantOrderId = order.merchantOrderId || order.phonepeMerchantOrderId;
+      const status = await fetchPhonePeOrderStatus(merchantOrderId);
+      await rtdbUpdate(`pending_orders/${orderId}`, {
+        lastReconciledAt: Date.now(),
+        reconcileAttempts: (Number(order.reconcileAttempts) || 0) + 1,
+      }, authToken).catch(() => { });
+
+      if (!status.ok) {
+        summary.errors++;
+        continue;
+      }
+
+      if (!isPhonePePaidState(status.state)) {
+        summary.skipped++;
+        continue;
+      }
+
+      if (status.amount && order.amountMinor && status.amount !== order.amountMinor) {
+        console.error(`[RECONCILE] amount mismatch for ${orderId}: ours=${order.amountMinor} phonepe=${status.amount}`);
+        summary.skipped++;
+        continue;
+      }
+
+      console.log(`[RECONCILE] Fulfilling paid order ${orderId} (${status.paymentId || merchantOrderId})`);
+      const result = await finalizeBookingServerSide(orderId, "phonepe", status.paymentId || merchantOrderId, authToken);
+      if (result.success) {
+        summary.fulfilled++;
+        console.log(`[RECONCILE] Fulfilled ${orderId} -> ticket ${result.ticket?.id || "(cached)"}`);
+      } else {
+        summary.failed++;
+        console.error(`[RECONCILE] Fulfillment failed for ${orderId}: ${result.error}`);
+      }
+    } catch (err: any) {
+      summary.errors++;
+      console.error(`[RECONCILE] Error processing ${orderId}:`, err?.message || err);
+    }
+  }
+
+  return summary;
 }
 
 // Build the Express application. Extracted so the same app can run as a
@@ -4424,7 +4682,7 @@ export async function createApp() {
       }
 
       const paymentState = (statusRes.state || "").toUpperCase();
-      const isSuccess = paymentState === "COMPLETED" || paymentState === "SUCCESS";
+      const isSuccess = isPhonePePaidState(paymentState);
       const isPending = paymentState === "PENDING" || paymentState === "INITIALIZED" || paymentState === "PAYMENT_INITIATED";
 
       if (isPending) {
@@ -4560,22 +4818,25 @@ export async function createApp() {
       // Falling back to re-serialised JSON only when rawBody is absent (e.g.
       // during local development without the raw-body middleware).
       const rawBody: string | Buffer = (req as any).rawBody || (typeof req.body === "string" ? req.body : JSON.stringify(req.body));
-      const signature = (req.headers["x-verify"] as string) || (req.headers["authorization"] as string) || "";
-      if (!verifyPhonePeWebhookSignature(rawBody, signature)) {
-        console.warn("[PHONEPE WEBHOOK] invalid signature");
+      const signatureCheck = verifyPhonePeWebhookRequest(rawBody, req.headers as any);
+      if (!signatureCheck.ok) {
+        console.warn(`[PHONEPE WEBHOOK] invalid signature (${signatureCheck.reason || "unknown"})`);
         return res.status(401).json({ success: false, error: "Invalid signature." });
       }
 
-      let payload: any = {};
-      try { payload = typeof req.body === "object" ? req.body : JSON.parse(Buffer.isBuffer(rawBody) ? rawBody.toString("utf8") : rawBody); } catch { return res.status(400).json({ success: false, error: "Invalid payload." }); }
+      // The route-level middleware has already parsed the raw body into JSON.
+      const envelope: any = req.body && typeof req.body === "object" ? req.body : {};
 
-      const data = payload?.data || payload;
-      const merchantOrderId = data?.merchantOrderId || data?.merchantTransactionId || "";
-      const state = (data?.state || data?.status || data?.code || "").toUpperCase();
-      const isSuccess = state === "COMPLETED" || state === "SUCCESS" || state === "PAYMENT_SUCCESS";
+      // PhonePe Standard Checkout v2 wraps the order in `payload` (older
+      // integrations used `data` or the top level). The previous parser read
+      // only `payload.data`, so every real callback was treated as "no order"
+      // and silently ignored — the paid order was never fulfilled when the
+      // customer's browser did not return to the site.
+      const parsedEvent = parsePhonePeWebhook(envelope);
+      const merchantOrderId = parsedEvent.merchantOrderId;
 
-      if (!merchantOrderId || !isSuccess) {
-        return res.json({ success: true, ignored: true });
+      if (!merchantOrderId || !isPhonePePaidState(parsedEvent.state)) {
+        return res.json({ success: true, ignored: true, reason: "no-matching-paid-order" });
       }
 
       const authToken = await getAdminAuthToken();
@@ -4590,12 +4851,26 @@ export async function createApp() {
         return res.json({ success: true, ignored: true });
       }
 
-      const [orderId] = matched;
+      const [orderId, matchedOrder] = matched;
       if ((await rtdbGet(`processed_orders/${orderId}`, authToken)).data) {
-        return res.json({ success: true });
+        return res.json({ success: true, alreadyProcessed: true });
       }
 
-      const paymentId = data?.transactionId || merchantOrderId;
+      // Amount reconciliation: never fulfil a callback whose amount does not
+      // match the server-authoritative pending order (prevents fulfilling a
+      // partial/forged callback against a larger order).
+      const webhookAmountMinor = parsedEvent.amountMinor;
+      if (webhookAmountMinor && matchedOrder?.amountMinor && webhookAmountMinor !== matchedOrder.amountMinor) {
+        console.error(`[PHONEPE WEBHOOK] amount mismatch for ${orderId}: ours=${matchedOrder.amountMinor} phonepe=${webhookAmountMinor}`);
+        await rtdbUpdate(`pending_orders/${orderId}`, {
+          webhookAmountMismatch: true,
+          webhookAmountMinor,
+          webhookReceivedAt: new Date().toISOString(),
+        }, authToken).catch(() => { });
+        return res.json({ success: true, ignored: true, amountMismatch: true });
+      }
+
+      const paymentId = parsedEvent.transactionId || merchantOrderId;
       const result = await finalizeBookingServerSide(orderId, "phonepe", paymentId, authToken);
       if (!result.success) {
         console.error(`[PHONEPE WEBHOOK] fulfillment failed for ${orderId}: ${result.error}`);
@@ -4606,6 +4881,42 @@ export async function createApp() {
       return res.status(500).json({ success: false, error: "Webhook processing failed." });
     }
   });
+
+  /**
+   * POST /api/phonepe/reconcile-pending
+   *
+   * Safety-net worker for paid-but-unfulfilled orders. Runs the same routine as
+   * the in-process interval, exposed for cron (Vercel Cron / external scheduler)
+   * where long-lived timers do not exist. Authorised by either:
+   *   - `x-reconcile-secret: <PAYMENT_RECONCILE_SECRET>` header, or
+   *   - a signed-in admin/event-manager token (via /api/admin/...).
+   */
+  const handleReconcilePendingPaymentOrders = async (req: any, res: any) => {
+    try {
+      if (!req.user) {
+        const configuredSecret = (process.env.PAYMENT_RECONCILE_SECRET || "").trim();
+        const providedSecret = String(req.headers["x-reconcile-secret"] || req.body?.secret || "").trim();
+        if (!configuredSecret || !providedSecret || providedSecret !== configuredSecret) {
+          return res.status(403).json({ success: false, error: "Not authorized to run payment reconciliation." });
+        }
+      }
+      const summary = await reconcilePendingPhonePeOrders({
+        ...(req.body?.minAgeMs !== undefined ? { minAgeMs: Math.max(0, Number(req.body.minAgeMs)) } : {}),
+        ...(req.body?.limit !== undefined ? { limit: Math.min(100, Math.max(1, Number(req.body.limit))) } : {}),
+      });
+      const whatsapp = await processWhatsAppRetryQueue(20);
+      return res.json({ success: true, ...summary, whatsapp });
+    } catch (err: any) {
+      console.error("[RECONCILE ENDPOINT ERROR]", err?.message || err);
+      return res.status(500).json({ success: false, error: err?.message || "Reconciliation failed." });
+    }
+  };
+  app.post("/api/phonepe/reconcile-pending", handleReconcilePendingPaymentOrders);
+  app.post(
+    "/api/admin/phonepe/reconcile-pending",
+    requireRole(["super_admin", "event_manager"]),
+    handleReconcilePendingPaymentOrders
+  );
 
   /**
    * POST /api/phonepe/recover-booking
@@ -4757,7 +5068,7 @@ export async function createApp() {
       }
 
       const paymentState = (statusRes.state || "").toUpperCase();
-      const isSuccess = paymentState === "COMPLETED" || paymentState === "SUCCESS";
+      const isSuccess = isPhonePePaidState(paymentState);
 
       if (!isSuccess) {
         return res.status(400).json({
@@ -5632,6 +5943,17 @@ export async function createApp() {
   setInterval(() => {
     sweepExpiredHolds().catch(err => console.error("Error in background sweeper:", err.message));
   }, 30 * 1000);
+
+  // Payment reconciliation: fulfil paid orders whose browser callback and
+  // webhook were both lost (closed tab, network drop, provider retry delay).
+  setInterval(() => {
+    reconcilePendingPhonePeOrders().catch(err => console.error("Error in payment reconciler:", err.message));
+  }, 2 * 60 * 1000);
+
+  // WhatsApp confirmation retry worker for tickets whose first send failed.
+  setInterval(() => {
+    processWhatsAppRetryQueue().catch(err => console.error("Error in WhatsApp retry worker:", err.message));
+  }, 60 * 1000);
 
   // Item 1: scheduled event publish/unpublish transitions — checked every
   // minute so draft events auto-publish and published events auto-archive
