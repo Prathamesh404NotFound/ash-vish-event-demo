@@ -13,6 +13,7 @@ import {
   LogOut,
   QrCode,
   Building2,
+  Handshake,
   ChevronRight,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
@@ -29,6 +30,7 @@ export const Navbar: React.FC<NavbarProps> = React.memo(({ onOpenSearch }) => {
   const { user, isAuthenticated, logout } = useAuth();
   const { myTickets, favorites } = useBooking();
   const { isAdmin, isTicketCounter } = useRoleAuth();
+  const isPartner = user?.role === 'event_partner' || user?.role === 'partner_staff';
 
   const navigate = useNavigate();
   const location = useLocation();
@@ -187,6 +189,14 @@ export const Navbar: React.FC<NavbarProps> = React.memo(({ onOpenSearch }) => {
                         <ChevronRight className="w-3 h-3 ml-auto opacity-50" />
                       </Link>
 
+                      {isPartner && (
+                        <Link to="/partner" onClick={() => setUserDropdownOpen(false)} className="w-full flex items-center gap-2.5 px-4 py-2 text-xs text-[#D4AF37] hover:bg-[#D4AF37]/10 transition-colors font-semibold">
+                          <Handshake className="w-3.5 h-3.5 shrink-0" />
+                          <span>Partner Portal</span>
+                          <ChevronRight className="w-3 h-3 ml-auto opacity-50" />
+                        </Link>
+                      )}
+
                       {(isTicketCounter || isAdmin) && (
                         <Link to="/counter" onClick={() => setUserDropdownOpen(false)} className="w-full flex items-center gap-2.5 px-4 py-2 text-xs text-[#D4AF37] hover:bg-[#D4AF37]/10 transition-colors font-semibold">
                           <QrCode className="w-3.5 h-3.5 shrink-0" />
@@ -272,6 +282,13 @@ export const Navbar: React.FC<NavbarProps> = React.memo(({ onOpenSearch }) => {
                 <Building2 className="w-4 h-4" />
                 <span>Organizer Portal</span>
               </Link>
+
+              {isPartner && (
+                <Link to="/partner" onClick={() => setMobileMenuOpen(false)} className="flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm text-[#D4AF37] hover:bg-[#D4AF37]/10 transition-colors font-semibold">
+                  <Handshake className="w-4 h-4" />
+                  <span>Partner Portal</span>
+                </Link>
+              )}
 
               {(isTicketCounter || isAdmin) && (
                 <Link to="/counter" onClick={() => setMobileMenuOpen(false)} className="flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm text-[#D4AF37] hover:bg-[#D4AF37]/10 transition-colors font-semibold">

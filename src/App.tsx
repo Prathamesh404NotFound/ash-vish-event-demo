@@ -75,6 +75,19 @@ const AdminCoupons = lazyWithRetry(() => import('./pages/admin/AdminCoupons').th
 const AdminReports = lazyWithRetry(() => import('./pages/admin/AdminReports').then(m => ({ default: m.AdminReports })));
 const AdminReviews = lazyWithRetry(() => import('./pages/admin/AdminReviews').then(m => ({ default: m.AdminReviews })));
 const AdminOrganizers = lazyWithRetry(() => import('./pages/admin/AdminOrganizers').then(m => ({ default: m.AdminOrganizers })));
+const AdminPartners = lazyWithRetry(() => import('./pages/admin/AdminPartners').then(m => ({ default: m.AdminPartners })));
+
+// Event Partner console (lazy-loaded)
+const PartnerLayout = lazyWithRetry(() => import('./components/PartnerLayout').then(m => ({ default: m.PartnerLayout })));
+const PartnerOverview = lazyWithRetry(() => import('./pages/partner/PartnerOverview').then(m => ({ default: m.PartnerOverview })));
+const PartnerEvents = lazyWithRetry(() => import('./pages/partner/PartnerEvents').then(m => ({ default: m.PartnerEvents })));
+const PartnerCounters = lazyWithRetry(() => import('./pages/partner/PartnerCounters').then(m => ({ default: m.PartnerCounters })));
+const PartnerTeam = lazyWithRetry(() => import('./pages/partner/PartnerTeam').then(m => ({ default: m.PartnerTeam })));
+const PartnerBookings = lazyWithRetry(() => import('./pages/partner/PartnerBookings').then(m => ({ default: m.PartnerBookings })));
+const PartnerPayments = lazyWithRetry(() => import('./pages/partner/PartnerPayments').then(m => ({ default: m.PartnerPayments })));
+const PartnerReports = lazyWithRetry(() => import('./pages/partner/PartnerReports').then(m => ({ default: m.PartnerReports })));
+const PartnerActivity = lazyWithRetry(() => import('./pages/partner/PartnerActivity').then(m => ({ default: m.PartnerActivity })));
+const PartnerProfile = lazyWithRetry(() => import('./pages/partner/PartnerProfile').then(m => ({ default: m.PartnerProfile })));
 const AdminCounters = lazyWithRetry(() => import('./pages/admin/AdminCounters').then(m => ({ default: m.AdminCounters })));
 const AdminShiftPage = lazyWithRetry(() => import('./pages/admin/AdminShiftPage').then(m => ({ default: m.AdminShiftPage })));
 const OrganizerDashboard = lazyWithRetry(() => import('./pages/OrganizerDashboard').then(m => ({ default: m.OrganizerDashboard })));
@@ -422,6 +435,7 @@ export default function App() {
               <Route path="users" element={<AdminUsers />} />
               <Route path="events" element={<AdminEvents />} />
               <Route path="organizers" element={<AdminOrganizers />} />
+              <Route path="partners" element={<AdminPartners />} />
               <Route path="seatmap" element={<AdminSeatMapBuilder />} />
               <Route path="bookings" element={<AdminBookings />} />
               <Route path="batch-tickets" element={<AdminBatchTickets />} />
@@ -434,6 +448,29 @@ export default function App() {
               <Route path="checkin" element={<AdminCheckinDashboard />} />
               <Route path="settings" element={<AdminSettings />} />
               <Route path="*" element={<Navigate to="/admin" replace />} />
+            </Route>
+
+            {/* Event Partner Console (Role: event_partner / partner_staff).
+                Hiding nav is not the security boundary: every /api/partner/*
+                route re-derives the partner scope server-side. */}
+            <Route
+              path="/partner"
+              element={
+                <RoleRoute allow={['event_partner', 'partner_staff']}>
+                  <PartnerLayout />
+                </RoleRoute>
+              }
+            >
+              <Route index element={<PartnerOverview />} />
+              <Route path="events" element={<PartnerEvents />} />
+              <Route path="counters" element={<PartnerCounters />} />
+              <Route path="team" element={<PartnerTeam />} />
+              <Route path="bookings" element={<PartnerBookings />} />
+              <Route path="payments" element={<PartnerPayments />} />
+              <Route path="reports" element={<PartnerReports />} />
+              <Route path="activity" element={<PartnerActivity />} />
+              <Route path="profile" element={<PartnerProfile />} />
+              <Route path="*" element={<Navigate to="/partner" replace />} />
             </Route>
 
             {/* Ticket Counter Dashboard Routes (Role: admin or ticket_counter) */}

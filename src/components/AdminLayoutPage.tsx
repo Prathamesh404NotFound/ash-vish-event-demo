@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom';
-import { Ticket, ShieldCheck, LayoutDashboard, Calendar, Users, QrCode, Settings, ArrowLeft, Tag, MessageSquare, Armchair, Building2, BarChart3, UserCheck, Clock, ChevronLeft, ChevronRight, Menu, X, Activity, Layers } from 'lucide-react';
+import { Ticket, ShieldCheck, LayoutDashboard, Calendar, Users, QrCode, Settings, ArrowLeft, Tag, MessageSquare, Armchair, Building2, BarChart3, UserCheck, Clock, ChevronLeft, ChevronRight, Menu, X, Activity, Layers, Handshake } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 
 export const AdminLayoutPage: React.FC = () => {
@@ -17,6 +17,7 @@ export const AdminLayoutPage: React.FC = () => {
     { title: 'Users', path: '/admin/users', icon: UserCheck, superAdminOnly: true },
     { title: 'Events', path: '/admin/events', icon: Calendar },
     { title: 'Organizers', path: '/admin/organizers', icon: Building2 },
+    { title: 'Event Partners', path: '/admin/partners', icon: Handshake },
     { title: 'Seat Map', path: '/admin/seatmap', icon: Armchair },
     { title: 'Bookings', path: '/admin/bookings', icon: Users },
     { title: 'Batch Tickets', path: '/admin/batch-tickets', icon: Layers },

@@ -8,6 +8,31 @@ dotenv.config();
 
 import { verifyFirebaseIdToken, TokenVerificationError } from "./src/lib/verify-token.js";
 import { rtdbGet, rtdbSet, rtdbUpdate, rtdbDelete, rtdbTransaction, rtdbPush } from "./src/lib/rtdb.js";
+import {
+  type PartnerAccount,
+  type PartnerCounter,
+  type PartnerSubUser,
+  type PartnerContext,
+  type PartnerBookingRow,
+  type PartnerBookingFilters,
+  type SubUserPermissions,
+  type PartnerPermissions,
+  normalizePartner,
+  normalizePartnerCounter,
+  normalizeSubUser,
+  asStringArray,
+  buildPartnerContext,
+  canAccessEvent,
+  canAccessCounter,
+  hasPartnerPermission,
+  partnerAccessDenial,
+  scopePartnerTickets,
+  toPartnerBookingRow,
+  bookingMatchesFilters,
+  summarizePartnerBookings,
+  redactBookingForViewer,
+  COUNTER_PAYMENT_METHODS,
+} from "./src/lib/partner.js";
 import { getFirebaseAdminIdToken } from "./src/lib/identity-admin.js";
 import { sendTicketWhatsApp, sendTicketWhatsAppWithImage, normalizePhoneNumber, formatDateDDMMMMYYYY, formatTime12h } from "./src/lib/enotify.js";
 import {
@@ -3116,6 +3141,14 @@ export async function createApp() {
         if (userSnap?.data?.role) role = userSnap.data.role;
       }
 
+      if (role === "customer" || !role) {
+        // Partner identities are stored as live records (not a role claim), so
+        // resolve them here as well — the console guard reads this value.
+        const partnerIdentity = await resolvePartnerIdentity(uid, verified.email || "");
+        if (!("error" in partnerIdentity)) {
+          role = partnerIdentity.ctx.kind === "sub_user" ? PARTNER_SUB_ROLE : PARTNER_ROLE;
+        }
+      }
       const STAFF_ROLES = ["admin", "super_admin", "event_manager", "ticket_counter", "counter_staff", "auditor"];
       const isStaff = STAFF_ROLES.includes(role);
       return res.json({ success: true, role, isStaff });
@@ -3140,7 +3173,17 @@ export async function createApp() {
       }
 
       const { uid, email } = verified;
-      const role = await fetchUserRoleFromRTDB(uid, token);
+      let role = await fetchUserRoleFromRTDB(uid, token);
+      // A newly invited Event Partner / sub-user may still carry the default
+      // "customer" profile label. Resolve the live partner record here so the
+      // console's route guard sees the correct role on the very first sign-in
+      // (this is also where a pending invite is claimed by verified email).
+      if (role === "customer" || !role) {
+        const partnerIdentity = await resolvePartnerIdentity(uid, email || "");
+        if (!("error" in partnerIdentity)) {
+          role = partnerIdentity.ctx.kind === "sub_user" ? PARTNER_SUB_ROLE : PARTNER_ROLE;
+        }
+      }
       return res.json({ success: true, uid, email, role });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });
@@ -12329,6 +12372,1478 @@ export async function createApp() {
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ============================================================
+  // EVENT PARTNER SUBSYSTEM
+  // ============================================================
+  // Roles introduced here:
+  //   event_partner  — partner owner. Sees only `eventIds` assigned by a
+  //                    Super Admin, and only counters it created itself.
+  //   partner_staff  — sub-user. Sees only its own `eventIds`/`counterIds`,
+  //                    intersected with what the partner still owns.
+  //
+  // Neither role is mapped into RBAC_LEVEL. Partners must never inherit the
+  // event_manager/super_admin hierarchy: `requirePartner` derives the scope
+  // from live records on every request, so suspending a partner or removing
+  // an event assignment revokes access immediately (nothing is cached in a
+  // token or trusted from a header).
+  // ============================================================
+
+  const PARTNER_ROLE = "event_partner";
+  const PARTNER_SUB_ROLE = "partner_staff";
+
+  const loadPartnerResources = async (partnerId?: string) => {
+    const token = await getAdminAuthToken();
+    const [partnersSnap, countersSnap, subsSnap, eventsSnap] = await Promise.all([
+      rtdbGet("eventPartners", token),
+      rtdbGet("partnerCounters", token),
+      rtdbGet("partnerSubUsers", token),
+      rtdbGet("events", token),
+    ]);
+    const partners: PartnerAccount[] = Object.entries((partnersSnap.data || {}) as Record<string, any>)
+      .map(([id, raw]) => normalizePartner(id, raw))
+      .filter((p) => !partnerId || p.id === partnerId);
+    const counters: PartnerCounter[] = Object.entries((countersSnap.data || {}) as Record<string, any>)
+      .map(([id, raw]) => normalizePartnerCounter(id, raw))
+      .filter((c) => !partnerId || c.partnerId === partnerId);
+    const subUsers: PartnerSubUser[] = Object.entries((subsSnap.data || {}) as Record<string, any>)
+      .map(([id, raw]) => normalizeSubUser(id, raw))
+      .filter((s) => !partnerId || s.partnerId === partnerId);
+    const events = (eventsSnap.data || {}) as Record<string, any>;
+    return { partners, counters, subUsers, events, token: token as string };
+  };
+
+  const loadAllPartnerCounters = async (): Promise<PartnerCounter[]> => {
+    const token = await getAdminAuthToken();
+    const snap = await rtdbGet("partnerCounters", token);
+    return Object.entries((snap.data || {}) as Record<string, any>).map(([id, raw]) =>
+      normalizePartnerCounter(id, raw)
+    );
+  };
+
+  const partnerEventSummary = (eventId: string, event: any) => {
+    const tiers = normalizeTiers(event?.ticketTiers);
+    const totalInventory = tiers.reduce((s: number, t: any) => s + (Number(t?.totalInventory) || 0), 0);
+    const remainingInventory = tiers.reduce((s: number, t: any) => s + (Number(t?.remainingInventory) || 0), 0);
+    return {
+      id: eventId,
+      title: String(event?.title || "Untitled Event"),
+      subtitle: String(event?.subtitle || ""),
+      category: String(event?.category || "concert"),
+      status: String(event?.status || "published"),
+      date: String(event?.date || ""),
+      time: String(event?.time || ""),
+      venue: String(event?.venue || ""),
+      address: String(event?.address || ""),
+      city: String(event?.city || ""),
+      posterUrl: String(event?.posterUrl || ""),
+      coverUrl: String(event?.coverUrl || ""),
+      startingPrice: Number(event?.startingPrice) || 0,
+      totalCapacity: Number(event?.totalCapacity) || totalInventory,
+      totalInventory,
+      remainingInventory,
+      ticketTiers: tiers.map((t: any) => ({
+        id: String(t?.id ?? ""),
+        name: String(t?.name || "General"),
+        price: Number(t?.price) || 0,
+        description: String(t?.description || ""),
+        totalInventory: Number(t?.totalInventory) || 0,
+        remainingInventory: Number(t?.remainingInventory) || 0,
+        countAs: Number(t?.countAs) || 1,
+      })),
+      counterOnly: tiers.some((t: any) => t?.counterOnly === true),
+      isEventPublic: event?.isEventPublic !== false,
+      counterLocation: String(event?.counterLocation || ""),
+      counterTimingText: String(event?.counterTimingText || ""),
+      counterContactPhone: String(event?.counterContactPhone || ""),
+      earlyBird: event?.earlyBird || null,
+    };
+  };
+
+  /** Append an immutable partner-scoped activity record. Never fails the action. */
+  const writePartnerActivity = async (params: {
+    partnerId: string;
+    actorId: string;
+    actorRole: string;
+    action: string;
+    entityType: string;
+    entityId?: string;
+    eventId?: string;
+    counterId?: string;
+    subUserId?: string;
+    metadata?: Record<string, any>;
+  }): Promise<void> => {
+    try {
+      const token = await getAdminAuthToken();
+      if (!token) return;
+      await rtdbPush(
+        "partnerActivityLogs",
+        {
+          id: `pal_${Date.now()}_${secureRandomHex(4)}`,
+          partnerId: params.partnerId,
+          actorId: params.actorId,
+          actorRole: params.actorRole,
+          action: params.action,
+          entityType: params.entityType,
+          entityId: params.entityId || null,
+          eventId: params.eventId || null,
+          counterId: params.counterId || null,
+          subUserId: params.subUserId || null,
+          metadata: params.metadata || null,
+          timestamp: new Date().toISOString(),
+        },
+        token
+      );
+    } catch (err: any) {
+      console.error("[PARTNER AUDIT] Failed to write activity log:", err?.message || err);
+    }
+  };
+
+  /** Case-insensitive account lookup used for invite/claim linking. */
+  const findUserByEmail = async (email: string): Promise<{ uid: string; role: string } | null> => {
+    const normalized = String(email || "").trim().toLowerCase();
+    if (!normalized) return null;
+    const token = await getAdminAuthToken();
+    const snap = await rtdbGet("users", token);
+    for (const [uid, raw] of Object.entries((snap.data || {}) as Record<string, any>)) {
+      if (String((raw as any)?.email || "").toLowerCase() === normalized) {
+        return { uid, role: String((raw as any)?.role || "customer") };
+      }
+    }
+    return null;
+  };
+
+  /**
+   * Resolve the partner identity behind a verified Firebase uid.
+   * The scope is always recomputed from live records — never from the token.
+   */
+  const resolvePartnerIdentity = async (
+    uid: string,
+    email: string
+  ): Promise<{ ctx: PartnerContext } | { error: string; status: number }> => {
+    try {
+      const token = await getAdminAuthToken();
+      const [partnersSnap, countersSnap, subsSnap] = await Promise.all([
+        rtdbGet("eventPartners", token),
+        rtdbGet("partnerCounters", token),
+        rtdbGet("partnerSubUsers", token),
+      ]);
+      const partners = Object.entries((partnersSnap.data || {}) as Record<string, any>)
+        .map(([id, raw]) => normalizePartner(id, raw))
+        .filter((p) => !p.archived);
+      const counters = Object.entries((countersSnap.data || {}) as Record<string, any>).map(([id, raw]) =>
+        normalizePartnerCounter(id, raw)
+      );
+      const subs = Object.entries((subsSnap.data || {}) as Record<string, any>).map(([id, raw]) =>
+        normalizeSubUser(id, raw)
+      );
+      const lowerEmail = String(email || "").toLowerCase();
+      const selfSnap = await rtdbGet(`users/${uid}`, token);
+      const currentRole = String((selfSnap.data as any)?.role || "customer");
+      const STAFF_RESERVED = new Set([
+        "admin", "super_admin", "event_manager", "ticket_counter", "counter_staff", "auditor", "organizer",
+      ]);
+
+      // 1. Sub-user of any partner (explicit identity, or invite claim by email).
+      let subUser = subs.find((s) => s.userId === uid) || null;
+      if (!subUser && lowerEmail && !STAFF_RESERVED.has(currentRole)) {
+        const invited = subs.find((s) => !s.userId && s.email === lowerEmail);
+        if (invited) {
+          const owner = partners.find((p) => p.id === invited.partnerId);
+          if (owner && owner.status === "active" && String((owner as any).userId || "") !== uid) {
+            await rtdbUpdate(`partnerSubUsers/${invited.id}`, { userId: uid, updatedAt: new Date().toISOString() }, token);
+            await rtdbUpdate(`users/${uid}`, { role: PARTNER_SUB_ROLE, partnerId: owner.id, subUserId: invited.id }, token);
+            subUser = { ...invited, userId: uid, updatedAt: new Date().toISOString() };
+          }
+        }
+      }
+      if (subUser) {
+        const owner = partners.find((p) => p.id === subUser!.partnerId);
+        const denial = owner ? partnerAccessDenial(owner, subUser) : { status: 403, error: "Partner account not found." };
+        if (denial) return denial;
+        const ctx = buildPartnerContext(owner!, counters, { uid, email: lowerEmail, subUser });
+        return { ctx };
+      }
+
+      // 2. Partner owner (explicit identity, or invite claim by email).
+      let partner = partners.find((p) => p.userId === uid) || null;
+      if (!partner && lowerEmail && !STAFF_RESERVED.has(currentRole)) {
+        const invited = partners.find(
+          (p) => !p.userId && p.email === lowerEmail && p.status === "active" && !(p as any).archived
+        );
+        if (invited) {
+          await rtdbUpdate(`eventPartners/${invited.id}`, { userId: uid, updatedAt: new Date().toISOString() }, token);
+          await rtdbUpdate(`users/${uid}`, { role: PARTNER_ROLE, partnerId: invited.id }, token);
+          partner = { ...invited, userId: uid, updatedAt: new Date().toISOString() };
+        }
+      }
+      if (!partner) {
+        // A sub-user email may also match a partner record — handled above.
+        return { error: "No Event Partner account is linked to this sign-in.", status: 403 };
+      }
+      const denial = partnerAccessDenial(partner);
+      if (denial) return denial;
+      const ctx = buildPartnerContext(partner, counters, { uid, email: lowerEmail });
+      return { ctx };
+    } catch (err: any) {
+      console.error("[PARTNER IDENTITY] failed:", err?.message || err);
+      return { error: "Could not resolve partner access.", status: 500 };
+    }
+  };
+
+  /**
+   * Server-side guard for every /api/partner/* route. The optional permission
+   * is checked against the resolved (live) sub-user permission set.
+   */
+  const requirePartner = (permission?: keyof SubUserPermissions | keyof PartnerPermissions) => {
+    return async (req: any, res: any, next: any) => {
+      try {
+        const authHeader = req.headers.authorization;
+        if (!authHeader || !authHeader.startsWith("Bearer ")) {
+          return res.status(403).json({ success: false, error: "Access Denied: Missing authentication token." });
+        }
+        const token = authHeader.split(" ")[1];
+        const verified = await verifyFirebaseToken(token);
+        if (!verified) {
+          return res.status(403).json({ success: false, error: "Access Denied: Invalid authentication token." });
+        }
+        // Authorization comes from the live partner/sub-user record, not from
+        // a role string: the profile role is only a label and can lag behind
+        // creation or revocation. Staff roles are never claimable (guarded in
+        // the resolver), so this cannot upgrade an admin/counter account.
+        const resolved = await resolvePartnerIdentity(verified.uid, verified.email || "");
+        if ("error" in resolved) {
+          return res.status(resolved.status).json({ success: false, error: resolved.error });
+        }
+        const ctx = resolved.ctx;
+        if (permission && !hasPartnerPermission(ctx, permission)) {
+          return res.status(403).json({ success: false, error: `Access Denied: '${permission}' permission is not granted.` });
+        }
+        (req as any).partner = ctx;
+        (req as any).user = {
+          ...(req as any).user,
+          uid: verified.uid,
+          email: verified.email,
+          role: ctx.kind === "sub_user" ? PARTNER_SUB_ROLE : PARTNER_ROLE,
+          rbacRole: ctx.kind === "sub_user" ? PARTNER_SUB_ROLE : PARTNER_ROLE,
+          idToken: token,
+        };
+        return next();
+      } catch (err: any) {
+        return res.status(401).json({ success: false, error: "Authentication failed: " + err.message });
+      }
+    };
+  };
+
+  const requirePartnerOwner = (req: any, res: any): boolean => {
+    if (req.partner?.kind !== "partner") {
+      res.status(403).json({
+        success: false,
+        error: "Access Denied: only the Event Partner owner can manage team members and counters.",
+      });
+      return false;
+    }
+    return true;
+  };
+
+  const partnerEventIdsForRequest = (ctx: PartnerContext, body: any): string[] => {
+    const requested = asStringArray(body?.eventIds ?? (body?.eventId ? [body.eventId] : []), 50);
+    return requested.filter((id) => canAccessEvent(ctx, id));
+  };
+
+  /**
+   * Load bookings for one partner scope. Only tickets whose event AND counter
+   * both belong to the partner are considered; a partner can never see the
+   * other partner's sales even with a crafted counterId.
+   */
+  const loadPartnerBookingRows = async (
+    partnerId: string,
+    ctx: { eventIds: string[]; counterIds: string[]; kind: string; subUserId?: string; permissions: any },
+    filters: PartnerBookingFilters
+  ): Promise<PartnerBookingRow[]> => {
+    const token = await getAdminAuthToken();
+    const ticketsSnap = await rtdbGet("tickets", token);
+    const scoped = scopePartnerTickets((ticketsSnap.data || {}) as Record<string, any>, {
+      eventIds: ctx.eventIds,
+      counterIds: ctx.counterIds,
+      kind: ctx.kind === "sub_user" ? "sub_user" : "partner",
+      subUserId: ctx.subUserId,
+      permissions: ctx.permissions,
+    });
+    const rows = scoped.filter((row) => bookingMatchesFilters(row, filters));
+    rows.sort((a, b) => String(b.purchasedAt).localeCompare(String(a.purchasedAt)));
+    return rows;
+  };
+
+  const parseBookingFilters = (query: any): PartnerBookingFilters => ({
+    eventId: typeof query.eventId === "string" && query.eventId ? query.eventId : undefined,
+    counterId: typeof query.counterId === "string" && query.counterId ? query.counterId : undefined,
+    subUserId: typeof query.subUserId === "string" && query.subUserId ? query.subUserId : undefined,
+    tierName: typeof query.tierName === "string" && query.tierName ? query.tierName : undefined,
+    paymentMethod: typeof query.paymentMethod === "string" && query.paymentMethod ? query.paymentMethod : undefined,
+    paymentStatus: typeof query.paymentStatus === "string" && query.paymentStatus ? query.paymentStatus : undefined,
+    status: typeof query.status === "string" && query.status ? query.status : undefined,
+    dateFrom: typeof query.dateFrom === "string" && query.dateFrom ? query.dateFrom : undefined,
+    dateTo: typeof query.dateTo === "string" && query.dateTo ? query.dateTo : undefined,
+    search: typeof query.search === "string" && query.search ? query.search : undefined,
+  });
+
+  /* ------------------------- Super Admin APIs ------------------------- */
+
+  app.get("/api/admin/partners", requireRole(["super_admin"]), async (req: any, res) => {
+    try {
+      const { partners: allPartners, counters, subUsers, events } = await loadPartnerResources();
+      const partners = allPartners.filter((p) => !p.archived);
+      const token = (await getAdminAuthToken()) || req.user.idToken;
+      const ticketsSnap = await rtdbGet("tickets", token);
+      const tickets = Object.values((ticketsSnap.data || {}) as Record<string, any>) as any[];
+      const enriched = partners.map((p) => {
+        const partnerCounters = counters.filter((c) => c.partnerId === p.id);
+        const partnerSubs = subUsers.filter((s) => s.partnerId === p.id);
+        const counterIds = new Set(partnerCounters.map((c) => c.id));
+        const rows = tickets
+          .filter((t) => counterIds.has(String(t?.counterId || "")) && p.eventIds.includes(String(t?.eventId || "")))
+          .map(toPartnerBookingRow);
+        const report = summarizePartnerBookings(rows);
+        return {
+          ...p,
+          eventTitles: p.eventIds.map((id) => ({ id, title: String(events[id]?.title || "Removed event") })),
+          countersCount: partnerCounters.length,
+          activeCounters: partnerCounters.filter((c) => c.status === "active").length,
+          subUsersCount: partnerSubs.length,
+          bookingsCount: report.totalBookings,
+          ticketsSold: report.totalTickets,
+          revenue: report.totalRevenue,
+          hasAccount: Boolean(p.userId),
+        };
+      });
+      return res.json({ success: true, partners: enriched });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load event partners." });
+    }
+  });
+
+  app.get("/api/admin/partners/activity", requireRole(["super_admin"]), async (req: any, res) => {
+    try {
+      const token = (await getAdminAuthToken()) || req.user.idToken;
+      const snap = await rtdbGet("partnerActivityLogs", token);
+      let entries = Object.values((snap.data || {}) as Record<string, any>) as any[];
+      const partnerId = typeof req.query.partnerId === "string" ? req.query.partnerId : "";
+      if (partnerId) entries = entries.filter((e) => e?.partnerId === partnerId);
+      entries.sort((a, b) => String(b?.timestamp || "").localeCompare(String(a?.timestamp || "")));
+      const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 200));
+      return res.json({ success: true, activity: entries.slice(0, limit) });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load partner activity." });
+    }
+  });
+
+  // Assignable event list for the partner admin UI (all statuses).
+  app.get("/api/admin/partners/options/events", requireRole(["super_admin"]), async (req: any, res) => {
+    try {
+      const token = (await getAdminAuthToken()) || req.user.idToken;
+      const snap = await rtdbGet("events", token);
+      const events = Object.entries((snap.data || {}) as Record<string, any>)
+        .map(([id, e]: [string, any]) => ({
+          id,
+          title: String(e?.title || "Untitled Event"),
+          status: String(e?.status || "published"),
+          date: String(e?.date || ""),
+          venue: String(e?.venue || ""),
+          city: String(e?.city || ""),
+        }))
+        .sort((a, b) => a.title.localeCompare(b.title));
+      return res.json({ success: true, events });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load events." });
+    }
+  });
+
+  app.get("/api/admin/partners/:partnerId", requireRole(["super_admin"]), async (req: any, res) => {
+    try {
+      const { partnerId } = req.params;
+      const { partners, counters, subUsers, events } = await loadPartnerResources(partnerId);
+      const partner = partners.find((p) => p.id === partnerId);
+      if (!partner) return res.status(404).json({ success: false, error: "Event partner not found." });
+      const partnerCounters = counters.filter((c) => c.partnerId === partnerId);
+      const counterIds = partnerCounters.map((c) => c.id);
+      const rows = await loadPartnerBookingRows(
+        partnerId,
+        { eventIds: partner.eventIds, counterIds, kind: "partner", permissions: {} },
+        {}
+      );
+      return res.json({
+        success: true,
+        partner: {
+          ...partner,
+          events: partner.eventIds.map((id) => partnerEventSummary(id, events[id])),
+          counters: partnerCounters,
+          subUsers: subUsers.filter((s) => s.partnerId === partnerId),
+          report: summarizePartnerBookings(rows),
+          recentBookings: rows.slice(0, 50),
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load event partner." });
+    }
+  });
+
+  app.post("/api/admin/partners", requireRole(["super_admin"]), async (req: any, res) => {
+    try {
+      const name = String(req.body?.name || "").trim();
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      if (name.length < 2 || name.length > 120) {
+        return res.status(400).json({ success: false, error: "Partner name must be 2-120 characters." });
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ success: false, error: "A valid email address is required." });
+      }
+      const token = (await getAdminAuthToken()) || req.user.idToken;
+      const [partnersSnap, eventsSnap] = await Promise.all([rtdbGet("eventPartners", token), rtdbGet("events", token)]);
+      const existing = Object.values((partnersSnap.data || {}) as Record<string, any>) as any[];
+      if (existing.some((p) => String(p?.email || "").toLowerCase() === email && !p?.archived)) {
+        return res.status(409).json({ success: false, error: "An Event Partner already exists for this email." });
+      }
+      const events = (eventsSnap.data || {}) as Record<string, any>;
+      const requestedEvents = asStringArray(req.body?.eventIds ?? req.body?.events, 500);
+      const eventIds = requestedEvents.filter((id) => Boolean(events[id]));
+      if (requestedEvents.length !== eventIds.length) {
+        return res.status(400).json({ success: false, error: "One or more selected events do not exist." });
+      }
+      const account = await findUserByEmail(email);
+      let userId: string | null = null;
+      if (account) {
+        const staffReserved = ["admin", "super_admin", "event_manager", "ticket_counter", "counter_staff", "auditor", "organizer"];
+        if (staffReserved.includes(account.role)) {
+          return res.status(409).json({ success: false, error: "This email belongs to an existing staff account." });
+        }
+        userId = account.uid;
+        await rtdbUpdate(`users/${account.uid}`, { role: PARTNER_ROLE }, token);
+      }
+      const now = new Date().toISOString();
+      const partnerId = `partner_${Date.now()}_${secureRandomHex(4)}`;
+      const record: PartnerAccount = {
+        id: partnerId,
+        name,
+        email,
+        phone: String(req.body?.phone || "").trim().slice(0, 30),
+        organizationName: String(req.body?.organizationName || "").trim().slice(0, 160),
+        notes: String(req.body?.notes || "").trim().slice(0, 1000),
+        userId,
+        status: "active",
+        eventIds,
+        permissions: {
+          canAdjustPricing: req.body?.permissions?.canAdjustPricing === true,
+          canRefund: req.body?.permissions?.canRefund === true,
+          canScanTickets: req.body?.permissions?.canScanTickets !== false,
+        },
+        createdBy: req.user.uid,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await rtdbSet(`eventPartners/${partnerId}`, record, token);
+      await writeAuditEntry({
+        actorId: req.user.uid,
+        actorRole: req.user.rbacRole,
+        action: "partner.created",
+        entityType: "event_partner",
+        entityId: partnerId,
+        afterState: { ...record, linkedUserId: userId },
+      });
+      await writePartnerActivity({
+        partnerId,
+        actorId: req.user.uid,
+        actorRole: "super_admin",
+        action: "partner.created",
+        entityType: "event_partner",
+        entityId: partnerId,
+        metadata: { accountLinked: Boolean(userId), eventIds },
+      });
+      return res.status(201).json({ success: true, partner: record });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not create event partner." });
+    }
+  });
+
+  app.patch("/api/admin/partners/:partnerId", requireRole(["super_admin"]), async (req: any, res) => {
+    try {
+      const { partnerId } = req.params;
+      const token = (await getAdminAuthToken()) || req.user.idToken;
+      const before = (await rtdbGet(`eventPartners/${partnerId}`, token)).data as any;
+      if (!before || before.archived) {
+        return res.status(404).json({ success: false, error: "Event partner not found." });
+      }
+      const patch: Record<string, any> = { updatedAt: new Date().toISOString() };
+      if (req.body?.name !== undefined) {
+        const name = String(req.body.name).trim();
+        if (name.length < 2 || name.length > 120) {
+          return res.status(400).json({ success: false, error: "Partner name must be 2-120 characters." });
+        }
+        patch.name = name;
+      }
+      if (req.body?.phone !== undefined) patch.phone = String(req.body.phone).trim().slice(0, 30);
+      if (req.body?.organizationName !== undefined) {
+        patch.organizationName = String(req.body.organizationName).trim().slice(0, 160);
+      }
+      if (req.body?.notes !== undefined) patch.notes = String(req.body.notes).trim().slice(0, 1000);
+      if (req.body?.status !== undefined) {
+        const status = String(req.body.status);
+        if (!["active", "suspended"].includes(status)) {
+          return res.status(400).json({ success: false, error: "Status must be active or suspended." });
+        }
+        patch.status = status;
+        patch.suspendedAt = status === "suspended" ? new Date().toISOString() : null;
+      }
+      if (req.body?.permissions) {
+        patch.permissions = {
+          canAdjustPricing: req.body.permissions.canAdjustPricing === true,
+          canRefund: req.body.permissions.canRefund === true,
+          canScanTickets: req.body.permissions.canScanTickets !== false,
+        };
+      }
+      await rtdbUpdate(`eventPartners/${partnerId}`, patch, token);
+      await writeAuditEntry({
+        actorId: req.user.uid,
+        actorRole: req.user.rbacRole,
+        action: "partner.updated",
+        entityType: "event_partner",
+        entityId: partnerId,
+        beforeState: before,
+        afterState: { ...before, ...patch },
+      });
+      await writePartnerActivity({
+        partnerId,
+        actorId: req.user.uid,
+        actorRole: "super_admin",
+        action: patch.status === "suspended" ? "partner.suspended" : patch.status === "active" ? "partner.activated" : "partner.updated",
+        entityType: "event_partner",
+        entityId: partnerId,
+        metadata: { changed: Object.keys(patch) },
+      });
+      return res.json({ success: true, partner: { ...before, ...patch } });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not update event partner." });
+    }
+  });
+
+  /**
+   * Replace a partner's event assignments. Removing an event also deactivates
+   * counters that were bound to it and strips it (and those counters) from
+   * every sub-user, so access is revoked in the same request.
+   */
+  app.put("/api/admin/partners/:partnerId/events", requireRole(["super_admin"]), async (req: any, res) => {
+    try {
+      const { partnerId } = req.params;
+      const token = (await getAdminAuthToken()) || req.user.idToken;
+      const before = (await rtdbGet(`eventPartners/${partnerId}`, token)).data as any;
+      if (!before || before.archived) {
+        return res.status(404).json({ success: false, error: "Event partner not found." });
+      }
+      const eventsSnap = await rtdbGet("events", token);
+      const events = (eventsSnap.data || {}) as Record<string, any>;
+      const requested = asStringArray(req.body?.eventIds, 500);
+      const eventIds = requested.filter((id) => Boolean(events[id]));
+      if (requested.length !== eventIds.length) {
+        return res.status(400).json({ success: false, error: "One or more selected events do not exist." });
+      }
+      const removed = (Array.isArray(before.eventIds) ? before.eventIds : []).filter(
+        (id: string) => !eventIds.includes(id)
+      );
+
+      await rtdbUpdate(`eventPartners/${partnerId}`, { eventIds, updatedAt: new Date().toISOString() }, token);
+
+      // Cascade: counters lose the removed events; empty counters go inactive.
+      const [countersSnap, subsSnap] = await Promise.all([
+        rtdbGet("partnerCounters", token),
+        rtdbGet("partnerSubUsers", token),
+      ]);
+      const affectedCounters: string[] = [];
+      for (const [counterId, raw] of Object.entries((countersSnap.data || {}) as Record<string, any>)) {
+        const counter = normalizePartnerCounter(counterId, raw);
+        if (counter.partnerId !== partnerId) continue;
+        const remaining = counter.eventIds.filter((id) => eventIds.includes(id));
+        if (remaining.length === counter.eventIds.length) continue;
+        affectedCounters.push(counterId);
+        await rtdbUpdate(`partnerCounters/${counterId}`, {
+          eventIds: remaining,
+          status: remaining.length === 0 ? "inactive" : counter.status,
+          updatedAt: new Date().toISOString(),
+        }, token);
+      }
+      for (const [subId, raw] of Object.entries((subsSnap.data || {}) as Record<string, any>)) {
+        const sub = normalizeSubUser(subId, raw);
+        if (sub.partnerId !== partnerId) continue;
+        const nextEvents = sub.eventIds.filter((id) => eventIds.includes(id));
+        const nextCounters = sub.counterIds.filter((id) => !affectedCounters.includes(id));
+        if (nextEvents.length !== sub.eventIds.length || nextCounters.length !== sub.counterIds.length) {
+          await rtdbUpdate(`partnerSubUsers/${subId}`, {
+            eventIds: nextEvents,
+            counterIds: nextCounters,
+            status: nextEvents.length === 0 ? "inactive" : sub.status,
+            updatedAt: new Date().toISOString(),
+          }, token);
+        }
+      }
+
+      await writeAuditEntry({
+        actorId: req.user.uid,
+        actorRole: req.user.rbacRole,
+        action: "partner.events_assigned",
+        entityType: "event_partner",
+        entityId: partnerId,
+        beforeState: { eventIds: before.eventIds },
+        afterState: { eventIds, removed, affectedCounters },
+      });
+      await writePartnerActivity({
+        partnerId,
+        actorId: req.user.uid,
+        actorRole: "super_admin",
+        action: removed.length ? "partner.events_revoked" : "partner.events_assigned",
+        entityType: "event_partner",
+        entityId: partnerId,
+        metadata: { eventIds, removed, affectedCounters },
+      });
+      return res.json({ success: true, eventIds, removed, affectedCounters });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not update event assignments." });
+    }
+  });
+
+  /**
+   * Archive an Event Partner: access is revoked immediately (role reset,
+   * counters and sub-users deactivated) while sales history and audit logs
+   * are retained for reporting and disputes.
+   */
+  app.delete("/api/admin/partners/:partnerId", requireRole(["super_admin"]), async (req: any, res) => {
+    try {
+      const { partnerId } = req.params;
+      const token = (await getAdminAuthToken()) || req.user.idToken;
+      const before = (await rtdbGet(`eventPartners/${partnerId}`, token)).data as any;
+      if (!before || before.archived) {
+        return res.status(404).json({ success: false, error: "Event partner not found." });
+      }
+      const [countersSnap, subsSnap] = await Promise.all([
+        rtdbGet("partnerCounters", token),
+        rtdbGet("partnerSubUsers", token),
+      ]);
+      const now = new Date().toISOString();
+      const counterIds: string[] = [];
+      for (const [counterId, raw] of Object.entries((countersSnap.data || {}) as Record<string, any>)) {
+        if (String((raw as any)?.partnerId || "") !== partnerId) continue;
+        counterIds.push(counterId);
+        await rtdbUpdate(`partnerCounters/${counterId}`, { status: "inactive", updatedAt: now }, token);
+      }
+      for (const [subId, raw] of Object.entries((subsSnap.data || {}) as Record<string, any>)) {
+        const sub = (raw || {}) as any;
+        if (String(sub.partnerId || "") !== partnerId) continue;
+        await rtdbUpdate(`partnerSubUsers/${subId}`, { status: "inactive", updatedAt: now }, token);
+        if (sub.userId) await rtdbUpdate(`users/${sub.userId}`, { role: "customer" }, token);
+      }
+      if (before.userId) {
+        const userSnap = await rtdbGet(`users/${before.userId}`, token);
+        if (userSnap.data) await rtdbUpdate(`users/${before.userId}`, { role: "customer" }, token);
+      }
+      await rtdbUpdate(`eventPartners/${partnerId}`, {
+        status: "suspended",
+        archived: true,
+        archivedAt: now,
+        eventIds: [],
+        updatedAt: now,
+      }, token);
+      await writeAuditEntry({
+        actorId: req.user.uid,
+        actorRole: req.user.rbacRole,
+        action: "partner.deleted",
+        entityType: "event_partner",
+        entityId: partnerId,
+        beforeState: { email: before.email, name: before.name },
+        afterState: { archived: true, deactivatedCounters: counterIds.length },
+      });
+      await writePartnerActivity({
+        partnerId,
+        actorId: req.user.uid,
+        actorRole: "super_admin",
+        action: "partner.deleted",
+        entityType: "event_partner",
+        entityId: partnerId,
+        metadata: { deactivatedCounters: counterIds.length },
+      });
+      return res.json({ success: true, archived: true });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not delete event partner." });
+    }
+  });
+
+  /* ------------------------- Event Partner APIs ------------------------- */
+
+  app.get("/api/partner/me", requirePartner(), async (req: any, res) => {
+    try {
+      const ctx: PartnerContext = req.partner;
+      const { partners, counters, subUsers, events } = await loadPartnerResources(ctx.partnerId);
+      const partner = partners.find((p) => p.id === ctx.partnerId)!;
+      const partnerCounters = counters.filter((c) => ctx.counterIds.includes(c.id));
+      const partnerSubs = ctx.kind === "partner" ? subUsers.filter((s) => s.partnerId === ctx.partnerId) : [];
+      const scopedRows = await loadPartnerBookingRows(
+        ctx.partnerId,
+        { ...ctx, permissions: ctx.permissions },
+        {}
+      );
+      const report = summarizePartnerBookings(scopedRows);
+      return res.json({
+        success: true,
+        partner: {
+          id: partner.id,
+          name: partner.name,
+          email: partner.email,
+          phone: partner.phone,
+          organizationName: partner.organizationName,
+          status: partner.status,
+          permissions: partner.permissions,
+        },
+        viewer: {
+          kind: ctx.kind,
+          name: ctx.name,
+          email: ctx.email,
+          subUserId: ctx.subUserId || null,
+          permissions: ctx.permissions,
+        },
+        events: ctx.eventIds.map((id) => partnerEventSummary(id, events[id])),
+        counters: partnerCounters.map((c) => ({
+          ...c,
+          eventTitles: c.eventIds.map((id) => ({ id, title: String(events[id]?.title || "Removed event") })),
+        })),
+        subUsers: partnerSubs,
+        report,
+        recentBookings: scopedRows.slice(0, 25).map((r) => redactBookingForViewer(r, ctx.kind === "partner")),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load partner dashboard." });
+    }
+  });
+
+  app.get("/api/partner/events", requirePartner("viewEvent"), async (req: any, res) => {
+    try {
+      const ctx: PartnerContext = req.partner;
+      const { events } = await loadPartnerResources(ctx.partnerId);
+      return res.json({ success: true, events: ctx.eventIds.map((id) => partnerEventSummary(id, events[id])) });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load assigned events." });
+    }
+  });
+
+  app.get("/api/partner/events/:eventId", requirePartner("viewEvent"), async (req: any, res) => {
+    try {
+      const ctx: PartnerContext = req.partner;
+      const { eventId } = req.params;
+      if (!canAccessEvent(ctx, eventId)) {
+        return res.status(403).json({ success: false, error: "Access Denied: this event is not assigned to you." });
+      }
+      const token = await getAdminAuthToken();
+      const event = (await rtdbGet(`events/${eventId}`, token)).data as any;
+      if (!event) return res.status(404).json({ success: false, error: "Event not found." });
+      const rows = await loadPartnerBookingRows(ctx.partnerId, ctx, { eventId });
+      return res.json({
+        success: true,
+        event: partnerEventSummary(eventId, event),
+        counters: (await loadAllPartnerCounters()).filter((c) => ctx.counterIds.includes(c.id) && c.eventIds.includes(eventId)),
+        report: summarizePartnerBookings(rows),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load event." });
+    }
+  });
+
+  app.get("/api/partner/counters", requirePartner(), async (req: any, res) => {
+    try {
+      const ctx: PartnerContext = req.partner;
+      const { events: allEvents } = await loadPartnerResources(ctx.partnerId);
+      const counters = (await loadAllPartnerCounters()).filter((c) => ctx.counterIds.includes(c.id));
+      const rows = await loadPartnerBookingRows(ctx.partnerId, ctx, {});
+      const report = summarizePartnerBookings(rows);
+      const revenueByCounter = new Map(report.byCounter.map((c) => [c.key, c]));
+      return res.json({
+        success: true,
+        counters: counters.map((c) => ({
+          ...c,
+          eventTitles: c.eventIds.map((id) => ({ id, title: String(allEvents[id]?.title || "Removed event") })),
+          sales: revenueByCounter.get(c.id) || { bookings: 0, tickets: 0, revenue: 0 },
+        })),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load counters." });
+    }
+  });
+
+  app.post("/api/partner/counters", requirePartner(), async (req: any, res) => {
+    if (!requirePartnerOwner(req, res)) return;
+    try {
+      const ctx: PartnerContext = req.partner;
+      const name = String(req.body?.name || "").trim();
+      const code = String(req.body?.code || "").trim().toUpperCase();
+      if (name.length < 2 || name.length > 80) {
+        return res.status(400).json({ success: false, error: "Counter name must be 2-80 characters." });
+      }
+      if (!/^[A-Z0-9_-]{2,40}$/.test(code)) {
+        return res.status(400).json({ success: false, error: "Counter code must be 2-40 letters, numbers, - or _." });
+      }
+      const eventIds = partnerEventIdsForRequest(ctx, req.body);
+      if (eventIds.length === 0) {
+        return res.status(400).json({ success: false, error: "Select at least one event assigned to you." });
+      }
+      const token = await getAdminAuthToken();
+      const existing = (await rtdbGet("partnerCounters", token)).data || {};
+      const duplicate = Object.values(existing as Record<string, any>).some(
+        (c: any) => c?.partnerId === ctx.partnerId && String(c?.code || "").toUpperCase() === code
+      );
+      if (duplicate) {
+        return res.status(409).json({ success: false, error: "You already have a counter with this code." });
+      }
+      const now = new Date().toISOString();
+      const counterId = `pcounter_${Date.now()}_${secureRandomHex(4)}`;
+      const record: PartnerCounter = {
+        id: counterId,
+        partnerId: ctx.partnerId,
+        name,
+        code,
+        eventIds,
+        location: String(req.body?.location || "").trim().slice(0, 200),
+        description: String(req.body?.description || "").trim().slice(0, 500),
+        status: req.body?.status === "inactive" ? "inactive" : "active",
+        paymentMethods: asStringArray(req.body?.paymentMethods, 10).filter((m) =>
+          (COUNTER_PAYMENT_METHODS as readonly string[]).includes(m)
+        ).slice(0, 10) || [],
+        permissions: {
+          createBookings: req.body?.permissions?.createBookings !== false,
+          processPayments: req.body?.permissions?.processPayments !== false,
+          scanTickets: req.body?.permissions?.scanTickets === true,
+        },
+        operatorSubUserIds: [],
+        createdBy: req.user.uid,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (record.paymentMethods.length === 0) record.paymentMethods = ["cash", "upi"];
+      await rtdbSet(`partnerCounters/${counterId}`, record, token);
+      await writePartnerActivity({
+        partnerId: ctx.partnerId,
+        actorId: req.user.uid,
+        actorRole: PARTNER_ROLE,
+        action: "counter.created",
+        entityType: "counter",
+        entityId: counterId,
+        eventId: eventIds[0],
+        counterId,
+        metadata: { name, code, eventIds },
+      });
+      return res.status(201).json({ success: true, counter: record });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not create counter." });
+    }
+  });
+
+  app.patch("/api/partner/counters/:counterId", requirePartner(), async (req: any, res) => {
+    if (!requirePartnerOwner(req, res)) return;
+    try {
+      const ctx: PartnerContext = req.partner;
+      const { counterId } = req.params;
+      if (!canAccessCounter(ctx, counterId)) {
+        return res.status(404).json({ success: false, error: "Counter not found." });
+      }
+      const token = await getAdminAuthToken();
+      const before = normalizePartnerCounter(counterId, (await rtdbGet(`partnerCounters/${counterId}`, token)).data);
+      const patch: Record<string, any> = { updatedAt: new Date().toISOString() };
+      if (req.body?.name !== undefined) {
+        const name = String(req.body.name).trim();
+        if (name.length < 2 || name.length > 80) {
+          return res.status(400).json({ success: false, error: "Counter name must be 2-80 characters." });
+        }
+        patch.name = name;
+      }
+      if (req.body?.eventIds !== undefined || req.body?.eventId !== undefined) {
+        const eventIds = partnerEventIdsForRequest(ctx, req.body);
+        if (eventIds.length === 0) {
+          return res.status(400).json({ success: false, error: "Select at least one event assigned to you." });
+        }
+        patch.eventIds = eventIds;
+      }
+      if (req.body?.location !== undefined) patch.location = String(req.body.location).trim().slice(0, 200);
+      if (req.body?.description !== undefined) patch.description = String(req.body.description).trim().slice(0, 500);
+      if (req.body?.status !== undefined) {
+        patch.status = req.body.status === "inactive" ? "inactive" : "active";
+      }
+      if (req.body?.paymentMethods !== undefined) {
+        const methods = asStringArray(req.body.paymentMethods, 10).filter((m) =>
+          (COUNTER_PAYMENT_METHODS as readonly string[]).includes(m)
+        );
+        if (methods.length === 0) {
+          return res.status(400).json({ success: false, error: "Select at least one payment method." });
+        }
+        patch.paymentMethods = methods;
+      }
+      if (req.body?.permissions !== undefined) {
+        patch.permissions = {
+          createBookings: req.body.permissions?.createBookings !== false,
+          processPayments: req.body.permissions?.processPayments !== false,
+          scanTickets: req.body.permissions?.scanTickets === true,
+        };
+      }
+      await rtdbUpdate(`partnerCounters/${counterId}`, patch, token);
+      await writePartnerActivity({
+        partnerId: ctx.partnerId,
+        actorId: req.user.uid,
+        actorRole: PARTNER_ROLE,
+        action: patch.status === "inactive" ? "counter.deactivated" : patch.status === "active" ? "counter.activated" : "counter.updated",
+        entityType: "counter",
+        entityId: counterId,
+        counterId,
+        metadata: { changed: Object.keys(patch) },
+      });
+      return res.json({ success: true, counter: { ...before, ...patch } });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not update counter." });
+    }
+  });
+
+  app.delete("/api/partner/counters/:counterId", requirePartner(), async (req: any, res) => {
+    if (!requirePartnerOwner(req, res)) return;
+    try {
+      const ctx: PartnerContext = req.partner;
+      const { counterId } = req.params;
+      if (!ctx.counterIds.includes(counterId)) {
+        return res.status(404).json({ success: false, error: "Counter not found." });
+      }
+      const token = await getAdminAuthToken();
+      const counterSnap = await rtdbGet(`partnerCounters/${counterId}`, token);
+      if (!counterSnap.data || String((counterSnap.data as any).partnerId) !== ctx.partnerId) {
+        return res.status(404).json({ success: false, error: "Counter not found." });
+      }
+      const now = new Date().toISOString();
+      await rtdbUpdate(`partnerCounters/${counterId}`, { status: "inactive", deletedAt: now, updatedAt: now }, token);
+      const subsSnap = await rtdbGet("partnerSubUsers", token);
+      for (const [subId, raw] of Object.entries((subsSnap.data || {}) as Record<string, any>)) {
+        const sub = normalizeSubUser(subId, raw);
+        if (sub.partnerId !== ctx.partnerId || !sub.counterIds.includes(counterId)) continue;
+        await rtdbUpdate(`partnerSubUsers/${subId}`, {
+          counterIds: sub.counterIds.filter((id) => id !== counterId),
+          updatedAt: now,
+        }, token);
+      }
+      await writePartnerActivity({
+        partnerId: ctx.partnerId,
+        actorId: req.user.uid,
+        actorRole: PARTNER_ROLE,
+        action: "counter.deleted",
+        entityType: "counter",
+        entityId: counterId,
+        counterId,
+      });
+      return res.json({ success: true, deleted: true });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not delete counter." });
+    }
+  });
+
+  app.get("/api/partner/sub-users", requirePartner(), async (req: any, res) => {
+    try {
+      const ctx: PartnerContext = req.partner;
+      const token = await getAdminAuthToken();
+      const snap = await rtdbGet("partnerSubUsers", token);
+      const subs = Object.entries((snap.data || {}) as Record<string, any>)
+        .map(([id, raw]) => normalizeSubUser(id, raw))
+        .filter((s) => s.partnerId === ctx.partnerId);
+      const visible = ctx.kind === "partner" ? subs : subs.filter((s) => s.id === ctx.subUserId);
+      return res.json({ success: true, subUsers: visible });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load team." });
+    }
+  });
+
+  app.post("/api/partner/sub-users", requirePartner(), async (req: any, res) => {
+    if (!requirePartnerOwner(req, res)) return;
+    try {
+      const ctx: PartnerContext = req.partner;
+      const name = String(req.body?.name || "").trim();
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      if (name.length < 2 || name.length > 120) {
+        return res.status(400).json({ success: false, error: "Full name must be 2-120 characters." });
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ success: false, error: "A valid email address is required." });
+      }
+      const eventIds = partnerEventIdsForRequest(ctx, req.body);
+      if (eventIds.length === 0) {
+        return res.status(400).json({ success: false, error: "Assign at least one of your events." });
+      }
+      const token = await getAdminAuthToken();
+      const counters = await loadAllPartnerCounters();
+      const ownedCounters = counters.filter((c) => ctx.counterIds.includes(c.id));
+      const requestedCounters = asStringArray(req.body?.counterIds, 50);
+      const counterIds = requestedCounters.filter((id) => ownedCounters.some((c) => c.id === id));
+      if (counterIds.length !== requestedCounters.length) {
+        return res.status(400).json({ success: false, error: "One or more counters are not yours." });
+      }
+      // Every assigned counter must serve at least one of the sub-user's events.
+      for (const id of counterIds) {
+        const counter = ownedCounters.find((c) => c.id === id)!;
+        if (!counter.eventIds.some((e) => eventIds.includes(e))) {
+          return res.status(400).json({ success: false, error: `Counter '${counter.name}' does not serve the selected events.` });
+        }
+      }
+      const subsSnap = await rtdbGet("partnerSubUsers", token);
+      const duplicateEmail = Object.entries((subsSnap.data || {}) as Record<string, any>).some(
+        ([, raw]) => String((raw as any)?.partnerId || "") === ctx.partnerId && String((raw as any)?.email || "").toLowerCase() === email
+      );
+      if (duplicateEmail) {
+        return res.status(409).json({ success: false, error: "A team member with this email already exists." });
+      }
+      const account = await findUserByEmail(email);
+      if (account) {
+        const reserved = ["admin", "super_admin", "event_manager", "ticket_counter", "counter_staff", "auditor", "organizer", PARTNER_ROLE];
+        if (reserved.includes(account.role)) {
+          return res.status(409).json({ success: false, error: "This email already belongs to a staff or partner account." });
+        }
+      }
+      const perms = req.body?.permissions || {};
+      const now = new Date().toISOString();
+      const subUserId = `psub_${Date.now()}_${secureRandomHex(4)}`;
+      const record: PartnerSubUser = {
+        id: subUserId,
+        partnerId: ctx.partnerId,
+        name,
+        email,
+        phone: String(req.body?.phone || "").trim().slice(0, 30),
+        userId: account?.uid || null,
+        status: req.body?.status === "inactive" ? "inactive" : "active",
+        eventIds,
+        counterIds,
+        permissions: {
+          viewEvent: perms.viewEvent !== false,
+          accessCounter: perms.accessCounter !== false,
+          createBookings: perms.createBookings !== false,
+          processPayments: perms.processPayments !== false,
+          viewOwnBookings: perms.viewOwnBookings !== false,
+          viewCounterSales: perms.viewCounterSales === true,
+          viewReports: perms.viewReports === true,
+          scanTickets: perms.scanTickets === true,
+        },
+        createdBy: req.user.uid,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await rtdbSet(`partnerSubUsers/${subUserId}`, record, token);
+      if (account) {
+        await rtdbUpdate(`users/${account.uid}`, { role: PARTNER_SUB_ROLE, partnerId: ctx.partnerId, subUserId }, token);
+      }
+      for (const id of counterIds) {
+        const counter = ownedCounters.find((c) => c.id === id)!;
+        await rtdbUpdate(`partnerCounters/${id}`, {
+          operatorSubUserIds: Array.from(new Set([...counter.operatorSubUserIds, subUserId])),
+          updatedAt: now,
+        }, token);
+      }
+      await writePartnerActivity({
+        partnerId: ctx.partnerId,
+        actorId: req.user.uid,
+        actorRole: PARTNER_ROLE,
+        action: "sub_user.created",
+        entityType: "sub_user",
+        entityId: subUserId,
+        subUserId,
+        eventId: eventIds[0],
+        metadata: { email, eventIds, counterIds, accountLinked: Boolean(account) },
+      });
+      return res.status(201).json({ success: true, subUser: record, inviteClaimed: Boolean(account) });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not create team member." });
+    }
+  });
+
+  app.patch("/api/partner/sub-users/:subUserId", requirePartner(), async (req: any, res) => {
+    if (!requirePartnerOwner(req, res)) return;
+    try {
+      const ctx: PartnerContext = req.partner;
+      const { subUserId } = req.params;
+      const token = await getAdminAuthToken();
+      const beforeRaw = (await rtdbGet(`partnerSubUsers/${subUserId}`, token)).data as any;
+      if (!beforeRaw || String(beforeRaw.partnerId || "") !== ctx.partnerId) {
+        return res.status(404).json({ success: false, error: "Team member not found." });
+      }
+      const before = normalizeSubUser(subUserId, beforeRaw);
+      const patch: Record<string, any> = { updatedAt: new Date().toISOString() };
+      if (req.body?.name !== undefined) {
+        const name = String(req.body.name).trim();
+        if (name.length < 2 || name.length > 120) {
+          return res.status(400).json({ success: false, error: "Full name must be 2-120 characters." });
+        }
+        patch.name = name;
+      }
+      if (req.body?.phone !== undefined) patch.phone = String(req.body.phone).trim().slice(0, 30);
+      const counters = (await loadAllPartnerCounters()).filter((c) => ctx.counterIds.includes(c.id));
+      if (req.body?.eventIds !== undefined) {
+        const eventIds = partnerEventIdsForRequest(ctx, req.body);
+        if (eventIds.length === 0) {
+          return res.status(400).json({ success: false, error: "Assign at least one of your events." });
+        }
+        patch.eventIds = eventIds;
+        patch.counterIds = before.counterIds.filter((id) => {
+          const c = counters.find((x) => x.id === id);
+          return Boolean(c && c.eventIds.some((e) => eventIds.includes(e)));
+        });
+      }
+      if (req.body?.counterIds !== undefined) {
+        const requested = asStringArray(req.body.counterIds, 50);
+        const allowedEvents = (patch.eventIds || before.eventIds) as string[];
+        const valid = requested.filter((id) => {
+          const c = counters.find((x) => x.id === id);
+          return Boolean(c && c.eventIds.some((e) => allowedEvents.includes(e)));
+        });
+        if (valid.length !== requested.length) {
+          return res.status(400).json({ success: false, error: "One or more counters are not available for the selected events." });
+        }
+        patch.counterIds = valid;
+      }
+      if (req.body?.permissions !== undefined) {
+        const perms = req.body.permissions || {};
+        patch.permissions = {
+          viewEvent: perms.viewEvent !== false,
+          accessCounter: perms.accessCounter !== false,
+          createBookings: perms.createBookings !== false,
+          processPayments: perms.processPayments !== false,
+          viewOwnBookings: perms.viewOwnBookings !== false,
+          viewCounterSales: perms.viewCounterSales === true,
+          viewReports: perms.viewReports === true,
+          scanTickets: perms.scanTickets === true,
+        };
+      }
+      if (req.body?.status !== undefined) {
+        patch.status = req.body.status === "inactive" ? "inactive" : "active";
+      }
+      await rtdbUpdate(`partnerSubUsers/${subUserId}`, patch, token);
+      await writePartnerActivity({
+        partnerId: ctx.partnerId,
+        actorId: req.user.uid,
+        actorRole: PARTNER_ROLE,
+        action: patch.permissions ? "sub_user.permissions_changed" : patch.status ? "sub_user.status_changed" : "sub_user.updated",
+        entityType: "sub_user",
+        entityId: subUserId,
+        subUserId,
+        metadata: { changed: Object.keys(patch) },
+      });
+      return res.json({ success: true, subUser: { ...before, ...patch } });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not update team member." });
+    }
+  });
+
+  app.delete("/api/partner/sub-users/:subUserId", requirePartner(), async (req: any, res) => {
+    if (!requirePartnerOwner(req, res)) return;
+    try {
+      const ctx: PartnerContext = req.partner;
+      const { subUserId } = req.params;
+      const token = await getAdminAuthToken();
+      const raw = (await rtdbGet(`partnerSubUsers/${subUserId}`, token)).data as any;
+      if (!raw || String(raw.partnerId || "") !== ctx.partnerId) {
+        return res.status(404).json({ success: false, error: "Team member not found." });
+      }
+      if (raw.userId) await rtdbUpdate(`users/${raw.userId}`, { role: "customer" }, token);
+      await rtdbDelete(`partnerSubUsers/${subUserId}`, token);
+      const counters = (await loadAllPartnerCounters()).filter((c) => c.operatorSubUserIds.includes(subUserId));
+      for (const counter of counters) {
+        await rtdbUpdate(`partnerCounters/${counter.id}`, {
+          operatorSubUserIds: counter.operatorSubUserIds.filter((id) => id !== subUserId),
+          updatedAt: new Date().toISOString(),
+        }, token);
+      }
+      await writePartnerActivity({
+        partnerId: ctx.partnerId,
+        actorId: req.user.uid,
+        actorRole: PARTNER_ROLE,
+        action: "sub_user.deleted",
+        entityType: "sub_user",
+        entityId: subUserId,
+        subUserId,
+        metadata: { email: raw.email },
+      });
+      return res.json({ success: true, deleted: true });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not remove team member." });
+    }
+  });
+
+  app.get("/api/partner/bookings", requirePartner(), async (req: any, res) => {
+    try {
+      const ctx: PartnerContext = req.partner;
+      const filters = parseBookingFilters(req.query);
+      if (filters.eventId && !canAccessEvent(ctx, filters.eventId)) {
+        return res.status(403).json({ success: false, error: "Access Denied: this event is not assigned to you." });
+      }
+      if (filters.counterId && !canAccessCounter(ctx, filters.counterId)) {
+        return res.status(403).json({ success: false, error: "Access Denied: this counter is not assigned to you." });
+      }
+      const rows = await loadPartnerBookingRows(ctx.partnerId, ctx, filters);
+      const limit = Math.min(1000, Math.max(1, Number(req.query.limit) || 300));
+      const includeCustomer = ctx.kind === "partner" ? true : Boolean(ctx.permissions.viewCounterSales) || Boolean(ctx.permissions.viewOwnBookings);
+      return res.json({
+        success: true,
+        bookings: rows.slice(0, limit).map((r) => redactBookingForViewer(r, includeCustomer)),
+        total: rows.length,
+        report: summarizePartnerBookings(rows),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load bookings." });
+    }
+  });
+
+  app.get("/api/partner/payments", requirePartner(), async (req: any, res) => {
+    try {
+      const ctx: PartnerContext = req.partner;
+      const filters = parseBookingFilters(req.query);
+      const rows = await loadPartnerBookingRows(ctx.partnerId, ctx, filters);
+      const report = summarizePartnerBookings(rows);
+      const includeCustomer = ctx.kind === "partner";
+      return res.json({
+        success: true,
+        payments: rows
+          .map((r) => ({
+            ticketId: r.ticketId,
+            bookingId: r.bookingId,
+            eventId: r.eventId,
+            eventTitle: r.eventTitle,
+            amount: r.totalPaid,
+            amountDue: r.amountDue,
+            method: r.paymentMethod,
+            status: r.paymentStatus,
+            reference: r.transactionRef,
+            counterName: r.counterName,
+            subUserName: r.subUserName,
+            paidAt: r.purchasedAt,
+            ticketStatus: r.status,
+            ...(includeCustomer ? { attendeeName: r.attendeeName, attendeePhone: r.attendeePhone } : {}),
+          }))
+          .slice(0, 500),
+        summary: {
+          totalCollected: report.totalRevenue,
+          totalRevenue: report.totalRevenue,
+          pendingPayments: report.pendingPayments,
+          byMethod: report.byPaymentMethod,
+        },
+        canRefund: false,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load payments." });
+    }
+  });
+
+  app.get("/api/partner/reports", requirePartner("viewReports"), async (req: any, res) => {
+    try {
+      const ctx: PartnerContext = req.partner;
+      const filters = parseBookingFilters(req.query);
+      if (filters.eventId && !canAccessEvent(ctx, filters.eventId)) {
+        return res.status(403).json({ success: false, error: "Access Denied: this event is not assigned to you." });
+      }
+      const rows = await loadPartnerBookingRows(ctx.partnerId, ctx, filters);
+      return res.json({
+        success: true,
+        report: summarizePartnerBookings(rows),
+        filters,
+        generatedAt: new Date().toISOString(),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not build report." });
+    }
+  });
+
+  app.get("/api/partner/activity", requirePartner(), async (req: any, res) => {
+    try {
+      const ctx: PartnerContext = req.partner;
+      const token = await getAdminAuthToken();
+      const snap = await rtdbGet("partnerActivityLogs", token);
+      let entries = Object.values((snap.data || {}) as Record<string, any>).filter(
+        (e) => e?.partnerId === ctx.partnerId
+      ) as any[];
+      // Sub-users only see their own actions unless they may view counter sales.
+      if (ctx.kind === "sub_user" && !ctx.permissions.viewCounterSales) {
+        entries = entries.filter((e) => e?.actorId === ctx.uid || e?.subUserId === ctx.subUserId);
+      }
+      entries.sort((a, b) => String(b?.timestamp || "").localeCompare(String(a?.timestamp || "")));
+      return res.json({ success: true, activity: entries.slice(0, 200) });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not load activity." });
+    }
+  });
+
+  app.patch("/api/partner/profile", requirePartner(), async (req: any, res) => {
+    if (!requirePartnerOwner(req, res)) return;
+    try {
+      const ctx: PartnerContext = req.partner;
+      const token = await getAdminAuthToken();
+      const patch: Record<string, any> = { updatedAt: new Date().toISOString() };
+      if (req.body?.name !== undefined) {
+        const name = String(req.body.name).trim();
+        if (name.length < 2 || name.length > 120) {
+          return res.status(400).json({ success: false, error: "Name must be 2-120 characters." });
+        }
+        patch.name = name;
+      }
+      if (req.body?.phone !== undefined) patch.phone = String(req.body.phone).trim().slice(0, 30);
+      if (req.body?.organizationName !== undefined) {
+        patch.organizationName = String(req.body.organizationName).trim().slice(0, 160);
+      }
+      await rtdbUpdate(`eventPartners/${ctx.partnerId}`, patch, token);
+      await writePartnerActivity({
+        partnerId: ctx.partnerId,
+        actorId: req.user.uid,
+        actorRole: PARTNER_ROLE,
+        action: "partner.profile_updated",
+        entityType: "event_partner",
+        entityId: ctx.partnerId,
+        metadata: { changed: Object.keys(patch) },
+      });
+      return res.json({ success: true });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not update profile." });
+    }
+  });
+
+  /**
+   * Counter sale created by a partner / sub-user. Reuses the canonical
+   * fulfillment pipeline (inventory, ticket, pass, WhatsApp/e-mail) by
+   * building a server-authoritative pending order, and attributes the sale to
+   * the partner counter and operator so it can never leak outside the scope.
+   */
+  app.post("/api/partner/bookings", requirePartner("createBookings"), async (req: any, res) => {
+    try {
+      const ctx: PartnerContext = req.partner;
+      const eventId = String(req.body?.eventId || "");
+      const counterId = String(req.body?.counterId || "");
+      const tierId = String(req.body?.tierId || "");
+      const quantity = Number(req.body?.quantity);
+      const attendeeName = String(req.body?.attendeeName || "").trim();
+      const attendeePhone = String(req.body?.attendeePhone || "").trim();
+      const attendeeEmail = String(req.body?.attendeeEmail || "").trim();
+      const paymentMethod = String(req.body?.paymentMethod || "cash");
+
+      if (!canAccessEvent(ctx, eventId)) {
+        return res.status(403).json({ success: false, error: "Access Denied: this event is not assigned to you." });
+      }
+      if (!canAccessCounter(ctx, counterId)) {
+        return res.status(403).json({ success: false, error: "Access Denied: this counter is not assigned to you." });
+      }
+      const counters = await loadAllPartnerCounters();
+      const counter = counters.find((c) => c.id === counterId);
+      if (!counter || !counter.eventIds.includes(eventId)) {
+        return res.status(403).json({ success: false, error: "This counter does not serve the selected event." });
+      }
+      if (counter.status !== "active") {
+        return res.status(409).json({ success: false, error: "This counter is inactive." });
+      }
+      if (!counter.permissions.createBookings) {
+        return res.status(403).json({ success: false, error: "This counter is not allowed to create bookings." });
+      }
+      if (!counter.paymentMethods.includes(paymentMethod)) {
+        return res.status(400).json({ success: false, error: "This payment method is not enabled for the counter." });
+      }
+      if (paymentMethod !== "cash" && !ctx.permissions.processPayments) {
+        return res.status(403).json({ success: false, error: "You are not permitted to process non-cash payments." });
+      }
+      if (paymentMethod !== "cash" && !counter.permissions.processPayments) {
+        return res.status(403).json({ success: false, error: "This counter is not allowed to process digital payments." });
+      }
+      if (attendeeName.length < 2) {
+        return res.status(400).json({ success: false, error: "Attendee name is required." });
+      }
+      if (attendeePhone && !/^[0-9+\s()-]{7,20}$/.test(attendeePhone)) {
+        return res.status(400).json({ success: false, error: "Enter a valid phone number." });
+      }
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
+        return res.status(400).json({ success: false, error: "Quantity must be between 1 and 50." });
+      }
+
+      const token = await getAdminAuthToken();
+      const event = (await rtdbGet(`events/${eventId}`, token)).data as any;
+      if (!event) return res.status(404).json({ success: false, error: "Event not found." });
+      if (["completed", "cancelled", "sold_out"].includes(String(event.status || "published"))) {
+        return res.status(409).json({ success: false, error: `Event is ${event.status}. Bookings are closed.` });
+      }
+      if (event.usesSeatMap !== false) {
+        // Seat-map events need atomic seat claims; those sales stay on the
+        // existing counter terminal so seat inventory is never double-sold.
+        return res.status(400).json({
+          success: false,
+          error: "This event uses seat selection. Sell these tickets from the ticket counter terminal.",
+        });
+      }
+      const tiers = normalizeTiers(event.ticketTiers);
+      const tier = tiers.find((t: any, i: number) => t?.id === tierId || (!t?.id && String(i) === tierId));
+      if (!tier) return res.status(404).json({ success: false, error: "Ticket category not found." });
+      const price = Number(tier.price);
+      if (!Number.isFinite(price) || price < 0) {
+        return res.status(400).json({ success: false, error: "Ticket category has an invalid price." });
+      }
+      if ((Number(tier.remainingInventory) || 0) < quantity) {
+        return res.status(409).json({ success: false, error: `Only ${tier.remainingInventory ?? 0} tickets left in ${tier.name || "this category"}.` });
+      }
+
+      const orderId = `ord_partner_${Date.now()}_${secureRandomHex(4)}`;
+      const amount = Math.round(price * quantity * 100) / 100;
+      await rtdbSet(`pending_orders/${orderId}`, {
+        eventId,
+        tierId: tier.id != null ? String(tier.id) : tierId,
+        seatIds: [],
+        quantity,
+        customerDetails: {
+          name: attendeeName,
+          email: attendeeEmail,
+          phone: attendeePhone,
+        },
+        userId: ctx.uid,
+        amount,
+        discount: 0,
+        couponCode: null,
+        createdAt: Date.now(),
+        paymentMethod,
+        isWalkIn: true,
+        counterId,
+        counterName: counter.name,
+        issuedBySubUserId: ctx.kind === "sub_user" ? ctx.subUserId : ctx.partnerId,
+        issuedBySubUserName: ctx.name,
+        scannedByStaffId: ctx.uid,
+        partnerId: ctx.partnerId,
+      }, token);
+
+      const result = await finalizeBookingServerSide(orderId, paymentMethod, orderId, token);
+      if (!result.success) {
+        await rtdbDelete(`pending_orders/${orderId}`, token).catch(() => {});
+        return res.status(409).json({ success: false, error: result.error || "Failed to complete booking." });
+      }
+
+      await writePartnerActivity({
+        partnerId: ctx.partnerId,
+        actorId: req.user.uid,
+        actorRole: ctx.kind === "sub_user" ? PARTNER_SUB_ROLE : PARTNER_ROLE,
+        action: "booking.created",
+        entityType: "ticket",
+        entityId: result.ticket?.id,
+        eventId,
+        counterId,
+        subUserId: ctx.subUserId,
+        metadata: {
+          quantity,
+          amount,
+          paymentMethod,
+          ticketNumber: result.ticket?.ticketNumber,
+        },
+      });
+
+      return res.status(201).json({
+        success: true,
+        ticket: result.ticket,
+        booking: result.booking,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err.message || "Could not create booking." });
     }
   });
 

@@ -242,7 +242,19 @@ export interface Counter extends PublicCounter {
   updatedBy?: string;
 }
 
-export type UserRole = 'customer' | 'admin' | 'ticket_counter' | 'organizer' | 'super_admin' | 'event_manager' | 'counter_staff' | 'auditor';
+export type UserRole =
+  | 'customer'
+  | 'admin'
+  | 'ticket_counter'
+  | 'organizer'
+  | 'super_admin'
+  | 'event_manager'
+  | 'counter_staff'
+  | 'auditor'
+  /** Partner owner — scoped to assigned events and own counters (server-enforced). */
+  | 'event_partner'
+  /** Partner sub-user — scoped to explicitly assigned events/counters. */
+  | 'partner_staff';
 export type OrganizerStatus = 'pending' | 'approved' | 'rejected';
 
 export interface OrganizerAccount {

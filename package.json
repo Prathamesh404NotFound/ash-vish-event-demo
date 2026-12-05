@@ -19,7 +19,8 @@
     "test:seat-selection": "tsx scripts/test-contiguous-seat-selection.ts",
     "test:multi-type": "tsx scripts/test-multi-type-tickets.ts",
     "test:phonepe-webhook": "tsx scripts/test-phonepe-webhook.ts",
-    "repair:walkin-orders": "tsx scripts/repair-walkin-orders.ts"
+    "repair:walkin-orders": "tsx scripts/repair-walkin-orders.ts",
+    "test:partner-rbac": "tsx scripts/test-partner-rbac.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -128,14 +128,24 @@ export const RoleRoute: React.FC<RoleRouteProps> = ({ allow, children }) => {
     counter_staff: ['ticket_counter', 'counter_staff'],
   };
 
+  // The partner console is not part of the staff hierarchy: a Super Admin has
+  // no partner record, so admitting them would only render empty scopes. They
+  // manage partners from /admin/partners instead.
+  const partnerPortalOnly = allow.includes('event_partner') || allow.includes('partner_staff');
+
   const isAllowed = allow.some((a) => {
     if (resolvedRole === a) return true;
     if (rbacRole === a) return true;
     const aliases = roleAliases[a] || [a];
     if (aliases.includes(resolvedRole)) return true;
     if (rbacRole && aliases.includes(rbacRole)) return true;
-    // Admins/Super-admins are allowed everywhere
-    if (resolvedRole === 'admin' || resolvedRole === 'super_admin' || rbacRole === 'super_admin') return true;
+    // Admins/Super-admins are allowed everywhere except the partner console
+    if (
+      !partnerPortalOnly &&
+      (resolvedRole === 'admin' || resolvedRole === 'super_admin' || rbacRole === 'super_admin')
+    ) {
+      return true;
+    }
     return false;
   });
 
