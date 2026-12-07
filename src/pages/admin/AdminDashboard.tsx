@@ -59,6 +59,24 @@ export const AdminDashboard: React.FC = () => {
     }
   }, [fetchReports, reportEventId]);
 
+  // The dashboard opens on the newest event instead of an aggregate across
+  // every show; "All Events" in the filter is one click away. Applied once so
+  // the choice is never overridden after the admin picks something.
+  const latestEvent = React.useMemo(() => {
+    if (events.length === 0) return null;
+    const stamp = (evt: any) => {
+      const parsed = Date.parse(String(evt?.date || evt?.createdAt || ''));
+      return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+    };
+    return events.reduce((newest, evt) => (stamp(evt) > stamp(newest) ? evt : newest), events[0]);
+  }, [events]);
+  const defaultEventAppliedRef = useRef(false);
+  useEffect(() => {
+    if (defaultEventAppliedRef.current || !latestEvent) return;
+    defaultEventAppliedRef.current = true;
+    setReportEventId(latestEvent.id);
+  }, [latestEvent]);
+
   // Self-heal: drop the filter if the selected event was deleted so the select
   // doesn't render blank and the dashboard stops querying a ghost id.
   useEffect(() => {
