@@ -115,7 +115,15 @@ export const RoleRoute: React.FC<RoleRouteProps> = ({ allow, children }) => {
   }
 
   // 3. Access denied state (logged in, but role not allowed or verification failed)
-  const resolvedRole = serverRole || user.role;
+  //
+  // The server role wins whenever it resolved a real staff/partner role. A
+  // bare 'customer' answer means "no staff or partner record found" — which is
+  // also what the endpoint reports when its RTDB role read fails — so in that
+  // one case keep the role the profile already synced. This is presentation
+  // only: every /api/admin/*, /api/counter/* and /api/partner/* route
+  // re-derives the caller's role on the server and rejects on its own.
+  const resolvedRole =
+    serverRole && serverRole !== 'customer' ? serverRole : (user.role as UserRole);
   const rbacRole = (user as any)?.rbacRole;
 
   // Role aliasing for legacy checks

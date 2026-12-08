@@ -2889,14 +2889,27 @@ export async function createApp() {
       return cached.role;
     }
 
+    // Every staff role is authoritative here. Previously only 'admin' and
+    // 'ticket_counter' were accepted, so a super_admin, event_manager,
+    // counter_staff or auditor fell through to the default users/$uid role
+    // ('customer') and the route guard then denied that person their own
+    // profile and dashboards. Roles stay server-derived: this is a read of
+    // the staff record, never a client-supplied value.
+    const KNOWN_ROLES = new Set([
+      'super_admin', 'admin', 'event_manager', 'organizer',
+      'counter_staff', 'ticket_counter', 'auditor',
+    ]);
+
     const lookupRole = async (authToken?: string): Promise<string | null> => {
       const staffRes = await rtdbGet(`staff/${uid}`, authToken);
-      if (staffRes.data && (staffRes.data.role === 'admin' || staffRes.data.role === 'ticket_counter')) {
-        return staffRes.data.role;
+      const staffRole = staffRes.data?.role;
+      if (typeof staffRole === 'string' && KNOWN_ROLES.has(staffRole)) {
+        return staffRole;
       }
 
       const userRes = await rtdbGet(`users/${uid}`, authToken);
-      return userRes.data?.role || null;
+      const userRole = userRes.data?.role;
+      return typeof userRole === 'string' && userRole ? userRole : null;
     };
 
     try {
