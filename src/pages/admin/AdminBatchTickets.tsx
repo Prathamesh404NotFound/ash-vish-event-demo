@@ -37,7 +37,7 @@ interface TicketBatch {
   deletedByEmail?: string;
 }
 
-const MAX_BATCH_QUANTITY = 500;
+const MAX_BATCH_QUANTITY = 1000;
 
 export const AdminBatchTickets: React.FC = () => {
   const { events, showToast } = useBooking();
@@ -53,6 +53,7 @@ export const AdminBatchTickets: React.FC = () => {
   const [lastBatch, setLastBatch] = useState<TicketBatch | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [sheetBatchId, setSheetBatchId] = useState<string | null>(null);
+  const [sheetProgress, setSheetProgress] = useState<string>('');
 
   const selectedEvent = useMemo(() => events.find((e) => e.id === eventId) || null, [events, eventId]);
   const tiers = selectedEvent?.ticketTiers || [];
@@ -147,6 +148,7 @@ export const AdminBatchTickets: React.FC = () => {
       return;
     }
     setSheetBatchId(batch.batchId);
+    setSheetProgress(`0 / ${tickets.length}`);
     try {
       const count = await generateQrSheetPdf({
         tickets: tickets.map((t) => ({ ticketNumber: t.ticketNumber, qrCodeValue: t.qrCodeValue })),
@@ -154,12 +156,14 @@ export const AdminBatchTickets: React.FC = () => {
         tierName: batch.tierName,
         batchId: batch.batchId,
         label: batch.label,
+        onProgress: (done, total) => setSheetProgress(`${done} / ${total}`),
       });
       showToast(`QR sheet ready: ${count} code(s) in one PDF.`, 'success');
     } catch (err: any) {
       showToast(err?.message || 'Could not build the QR sheet.', 'error');
     } finally {
       setSheetBatchId(null);
+      setSheetProgress('');
     }
   };
 
@@ -362,7 +366,11 @@ export const AdminBatchTickets: React.FC = () => {
                 className="px-3 py-2 rounded-xl bg-[#D4AF37] text-black text-xs font-bold flex items-center gap-2 disabled:opacity-60"
               >
                 <QrCode className="w-3.5 h-3.5" />
-                <span>{sheetBatchId === lastBatch.batchId ? 'Building sheet…' : 'QR Sheet (PDF)'}</span>
+                <span>
+                  {sheetBatchId === lastBatch.batchId
+                    ? `Building sheet… ${sheetProgress}`
+                    : 'QR Sheet (PDF)'}
+                </span>
               </button>
               <button
                 onClick={() => handleExport(lastBatch, 'csv')}

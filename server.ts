@@ -667,7 +667,8 @@ async function sendOrderConfirmationEmail(
   const email = customerDetails?.email;
   if (!email || !String(email).includes("@")) return;
   const name = customerDetails?.name || "Ticket Holder";
-  const isRes = details.ticketNumber.startsWith("ASH-RES-");
+  // Any prefix works here: ASH-RES-1234 or DIWALI-RES-1234 are both reservations.
+  const isRes = /^[A-Z0-9]+-RES-/i.test(details.ticketNumber || "");
   const subject = isRes ? `Reservation Confirmed — ${details.eventTitle}` : `Booking Confirmed — ${details.eventTitle}`;
   const text = isRes
     ? [
@@ -818,6 +819,19 @@ function hashIdempotencyKey(key: string): string {
  */
 function secureRandomHex(bytes: number = 8): string {
   return crypto.randomBytes(bytes).toString('hex');
+}
+
+/**
+ * Ticket-number prefix for an event, e.g. "ASH" → `ASH-1234-SRV`.
+ * Organizers can brand their printed stock per event. Only letters and digits
+ * are kept, capped at 12 characters, so the number stays printable and
+ * scannable. Anything unusable falls back to the house prefix `ASH`.
+ */
+const DEFAULT_TICKET_PREFIX = 'ASH';
+function resolveTicketPrefix(eventLike: any): string {
+  const raw = eventLike && typeof eventLike === 'object' ? (eventLike.ticketPrefix ?? eventLike.ticketIdPrefix) : '';
+  const cleaned = String(raw ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+  return cleaned || DEFAULT_TICKET_PREFIX;
 }
 
 function seatPriceForRow(tiers: any[], seatMapTierName: string): number | undefined {
@@ -2196,9 +2210,13 @@ async function finalizeBookingServerSide(
 
       // One ticket ID and ticket number for the whole booking
       ticketId = 'tkt_' + Date.now() + '_' + secureRandomHex(8);
-      ticketNum = isDeferred
-        ? `ASH-RES-${crypto.randomInt(1000, 10000)}`
-        : `ASH-${crypto.randomInt(1000, 10000)}-SRV`;
+      {
+        // Event-branded prefix (defaults to ASH when the event has none).
+        const tPrefix = resolveTicketPrefix(eventData);
+        ticketNum = isDeferred
+          ? `${tPrefix}-RES-${crypto.randomInt(1000, 10000)}`
+          : `${tPrefix}-${crypto.randomInt(1000, 10000)}-SRV`;
+      }
 
       // QR payload encodes the consolidated ticket (same HMAC scheme as single-tier)
       const issuedAt = new Date().toISOString();
@@ -2343,12 +2361,16 @@ async function finalizeBookingServerSide(
     } else {
       ticketId = 'tkt_' + Date.now() + '_' + secureRandomHex(8);
       bookingId = 'bkg_' + Date.now() + '_' + secureRandomHex(4);
-      ticketNum = isDeferred
-        ? `ASH-RES-${crypto.randomInt(1000, 10000)}`
-        : `ASH-${crypto.randomInt(1000, 10000)}-SRV`;
 
       const eventRes = await rtdbGet(`events/${eventId}`, authToken);
       const eventData = eventRes.data || {};
+      {
+        // Event-branded prefix (defaults to ASH when the event has none).
+        const tPrefix = resolveTicketPrefix(eventData);
+        ticketNum = isDeferred
+          ? `${tPrefix}-RES-${crypto.randomInt(1000, 10000)}`
+          : `${tPrefix}-${crypto.randomInt(1000, 10000)}-SRV`;
+      }
       eventTitle = eventData.title || "Live Event";
       eventPoster =
         eventData.posterUrl ||
@@ -10776,7 +10798,7 @@ export async function createApp() {
   // "100 VIP passes" for printing/hand-out. No attendee details are required
   // and nothing is sent over WhatsApp or e-mail — the operator downloads the
   // generated list (CSV/Excel) from the Batch Tickets panel instead.
-  const BATCH_TICKET_MAX_QUANTITY = 500;
+  const BATCH_TICKET_MAX_QUANTITY = 1000;
 
   app.post(
     "/api/admin/tickets/batches",
@@ -10847,11 +10869,13 @@ export async function createApp() {
         const createdAt = new Date().toISOString();
 
         // Human-readable, collision-free ticket numbers within this batch.
+        // The prefix is set per event (defaults to ASH).
+        const ticketPrefix = resolveTicketPrefix(event);
         const usedNumbers = new Set<string>();
         const nextTicketNumber = () => {
           let candidate = "";
           do {
-            candidate = `ASH-${crypto.randomInt(100000, 1000000)}`;
+            candidate = `${ticketPrefix}-${crypto.randomInt(100000, 1000000)}`;
           } while (usedNumbers.has(candidate));
           usedNumbers.add(candidate);
           return candidate;

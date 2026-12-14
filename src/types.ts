@@ -183,6 +183,11 @@ export interface EventItem {
   clonedFrom?: string;
   /** Custom Google Maps URL override (falls back to an address-based query when unset). */
   mapsUrl?: string;
+  /**
+   * Prefix for this event's ticket numbers, e.g. "ASH" gives `ASH-1234-SRV`.
+   * Letters and digits only. Defaults to `ASH` when unset.
+   */
+  ticketPrefix?: string | null;
   /** Human-readable presenter/organizer line shown on the event detail page. */
   presentedBy?: string;
   /**

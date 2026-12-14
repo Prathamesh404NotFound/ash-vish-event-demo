@@ -99,6 +99,8 @@ export const AdminEvents: React.FC = () => {
   const [faqsText, setFaqsText] = useState('');
   const [galleryUrls, setGalleryUrls] = useState<string[]>([]);
   const [mapsUrl, setMapsUrl] = useState('');
+  // Ticket-number prefix for this event, e.g. "ASH" gives ASH-1234-SRV.
+  const [ticketPrefix, setTicketPrefix] = useState('');
   const [externalBookingUrl, setExternalBookingUrl] = useState('');
   const [externalBookingEnabled, setExternalBookingEnabled] = useState(false);
   const [externalBookingShowTicketInfo, setExternalBookingShowTicketInfo] = useState(true);
@@ -271,6 +273,7 @@ export const AdminEvents: React.FC = () => {
     setFaqsText('');
     setGalleryUrls([]);
     setMapsUrl('');
+    setTicketPrefix('');
     setExternalBookingUrl('');
     setExternalBookingEnabled(false);
     setExternalBookingShowTicketInfo(true);
@@ -324,6 +327,7 @@ export const AdminEvents: React.FC = () => {
     setPerksText((evt.perks || []).join(', '));
     setArtistsText((evt.artists || []).map((a) => `${a.name}${a.role ? ` | ${a.role}` : ''}`).join('\n'));
     setMapsUrl(evt.mapsUrl || '');
+    setTicketPrefix(evt.ticketPrefix || '');
     const legacyBookingUrl = typeof evt.externalBookingUrl === 'string' ? evt.externalBookingUrl.trim() : '';
     const cleanLegacyBookingUrl = ['null', 'undefined'].includes(legacyBookingUrl.toLowerCase()) ? '' : legacyBookingUrl;
     setExternalBookingUrl(cleanLegacyBookingUrl);
@@ -743,6 +747,7 @@ export const AdminEvents: React.FC = () => {
       faqs: formattedFaqs,
       schedule: formattedSchedule,
       mapsUrl: mapsUrl.trim() || null,
+      ticketPrefix: ticketPrefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12) || null,
       externalBookingEnabled,
       externalBookingShowTicketInfo,
       externalBookingUrl: externalBookingEnabled ? (cleanExternalBookingUrl || null) : null,
@@ -1345,6 +1350,22 @@ export const AdminEvents: React.FC = () => {
                       className="w-full bg-[#1C1C1C] border border-white/10 rounded-xl px-3.5 py-2.5 text-white focus:outline-none focus:border-[#D4AF37]"
                     />
                     <p className="text-[11px] text-gray-500 mt-1">Optional. Overrides the default address-based map link.</p>
+                  </div>
+                  <div>
+                    <label className="text-gray-300 font-bold block mb-1">Ticket ID Prefix</label>
+                    <input
+                      type="text"
+                      value={ticketPrefix}
+                      onChange={(e) => setTicketPrefix(e.target.value.toUpperCase())}
+                      maxLength={12}
+                      placeholder="ASH"
+                      className="w-full bg-[#1C1C1C] border border-white/10 rounded-xl px-3.5 py-2.5 text-white focus:outline-none focus:border-[#D4AF37]"
+                    />
+                    <p className="text-[11px] text-gray-500 mt-1">
+                      Letters and numbers only. Example: prefix <span className="font-mono">DIWALI</span> makes ticket IDs{' '}
+                      <span className="font-mono">DIWALI-482913</span>. Leave blank to use <span className="font-mono">ASH</span>.
+                      This applies to new tickets only.
+                    </p>
                   </div>
                   <div className="p-4 rounded-xl bg-[#1C1C1C] border border-white/10 space-y-3">
                     <div className="flex items-center justify-between gap-3">
