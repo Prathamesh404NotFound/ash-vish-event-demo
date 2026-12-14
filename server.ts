@@ -11070,19 +11070,36 @@ export async function createApp() {
           return res.json({ success: true, alreadyDeleted: true, deleted: 0 });
         }
 
-        const ticketIds: string[] = Array.isArray(batch.ticketIds) ? batch.ticketIds : [];
+        const ticketIds: string[] = Array.isArray(batch.ticketIds) && batch.ticketIds.length > 0
+          ? batch.ticketIds.map(String)
+          : (Array.isArray(batch.tickets) ? batch.tickets.map((t: any) => String(t?.id || "")).filter(Boolean) : []);
+        if (ticketIds.length === 0) {
+          return res.status(409).json({ success: false, error: "This batch has no tickets to delete." });
+        }
 
         // Never delete a batch containing tickets that were already scanned —
         // the gate history must stay intact.
+        //
+        // Reads and writes go in small parallel chunks. A single 1000-ticket
+        // batch means 2000+ RTDB calls; a serial loop made the request time out
+        // and the panel showed "Could not delete the batch."
+        const CHUNK = 50;
         const usedTickets: string[] = [];
         const passIdsByTicket = new Map<string, string>();
-        for (const ticketId of ticketIds) {
-          const ticket = (await rtdbGet(`tickets/${ticketId}`, authToken)).data as any;
-          if (!ticket) continue;
-          if (ticket.passSlug?.id) passIdsByTicket.set(ticketId, String(ticket.passSlug.id));
-          if (ticket.status && ticket.status !== "valid" && ticket.status !== "deleted") {
-            usedTickets.push(ticket.ticketNumber || ticketId);
-          }
+        for (let offset = 0; offset < ticketIds.length; offset += CHUNK) {
+          const chunk = ticketIds.slice(offset, offset + CHUNK);
+          const snaps = await Promise.all(
+            chunk.map((id) => rtdbGet(`tickets/${id}`, authToken).catch(() => null))
+          );
+          snaps.forEach((snap, index) => {
+            const ticket = snap?.data as any;
+            if (!ticket) return;
+            const ticketId = chunk[index];
+            if (ticket.passSlug?.id) passIdsByTicket.set(ticketId, String(ticket.passSlug.id));
+            if (ticket.status && ticket.status !== "valid" && ticket.status !== "deleted") {
+              usedTickets.push(ticket.ticketNumber || ticketId);
+            }
+          });
         }
         if (usedTickets.length > 0) {
           return res.status(409).json({
@@ -11093,18 +11110,38 @@ export async function createApp() {
         }
 
         const deletedAt = new Date().toISOString();
-        for (const ticketId of ticketIds) {
-          await rtdbUpdate(`tickets/${ticketId}`, {
-            status: "deleted",
-            deletedAt,
-            deletedBy: req.user.uid,
-            deletedWithBatch: batchId,
-          }, authToken).catch(() => { });
-          const passId = passIdsByTicket.get(ticketId);
-          if (passId) await rtdbDelete(`passes/${passId}`, authToken).catch(() => { });
+        for (let offset = 0; offset < ticketIds.length; offset += CHUNK) {
+          const chunk = ticketIds.slice(offset, offset + CHUNK);
+          await Promise.all(
+            chunk.flatMap((ticketId) => {
+              const writes: Promise<any>[] = [
+                rtdbUpdate(`tickets/${ticketId}`, {
+                  status: "deleted",
+                  deletedAt,
+                  deletedBy: req.user.uid,
+                  deletedWithBatch: batchId,
+                }, authToken).catch(() => { }),
+              ];
+              const passId = passIdsByTicket.get(ticketId);
+              if (passId) writes.push(rtdbDelete(`passes/${passId}`, authToken).catch(() => { }));
+              return writes;
+            })
+          );
         }
 
-        const restored = await adjustInventoryTier(authToken, batch.eventId, batch.tierId, -Number(batch.quantity || 0));
+        // Return the tickets to inventory. The batch is already marked deleted,
+        // so a failed restore must not fail the whole request.
+        let restored = { success: false, error: "not attempted" } as { success: boolean; error?: string };
+        try {
+          restored = await adjustInventoryTier(
+            authToken,
+            batch.eventId,
+            batch.tierId,
+            -Math.abs(Number(batch.quantity || ticketIds.length || 0))
+          );
+        } catch (restoreErr: any) {
+          console.warn(`[BATCH DELETE] Inventory restore threw for ${batchId}: ${restoreErr?.message || restoreErr}`);
+        }
         if (!restored.success) {
           console.warn(`[BATCH DELETE] Inventory restore failed for ${batchId}: ${restored.error}`);
         }
