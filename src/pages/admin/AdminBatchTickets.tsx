@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Layers, Download, Trash2, Ticket as TicketIcon, AlertTriangle, RefreshCw } from 'lucide-react';
+import { Layers, Download, Trash2, Ticket as TicketIcon, AlertTriangle, RefreshCw, QrCode } from 'lucide-react';
 import { useBooking } from '../../contexts/BookingContext';
 import { safeFetch } from '../../lib/api';
 import { authenticatedApiHeaders } from '../../lib/authHeaders';
 import { downloadTable, type ExportFormat } from '../../lib/exportFile';
+import { generateQrSheetPdf } from '../../utils/qrSheet';
 
 interface BatchTicketRow {
   id: string;
@@ -51,6 +52,7 @@ export const AdminBatchTickets: React.FC = () => {
   const [batches, setBatches] = useState<TicketBatch[]>([]);
   const [lastBatch, setLastBatch] = useState<TicketBatch | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [sheetBatchId, setSheetBatchId] = useState<string | null>(null);
 
   const selectedEvent = useMemo(() => events.find((e) => e.id === eventId) || null, [events, eventId]);
   const tiers = selectedEvent?.ticketTiers || [];
@@ -108,7 +110,7 @@ export const AdminBatchTickets: React.FC = () => {
       `Generate ${qty} × ${selectedTier.name} ticket(s) for "${selectedEvent.title}"?\n\n` +
         `• ${qty} tickets will be removed from this tier's inventory.\n` +
         `• No attendee details are collected and no WhatsApp/email is sent.\n` +
-        `• Download the list afterwards — those passes are live and scannable.`
+        `• Download the QR sheet afterwards — those passes are live and scannable.`
     );
     if (!confirmed) return;
 
@@ -126,7 +128,7 @@ export const AdminBatchTickets: React.FC = () => {
       if (res.ok && res.data?.success && res.data.batch) {
         setLastBatch(res.data.batch);
         setLabel('');
-        showToast(`Generated ${qty} ticket(s). Download the list to print or hand them out.`, 'success');
+        showToast(`Generated ${qty} ticket(s). Download the QR sheet to print them.`, 'success');
         void loadBatches();
       } else {
         showToast(res.data?.error || 'Could not generate the ticket batch.', 'error');
@@ -135,6 +137,29 @@ export const AdminBatchTickets: React.FC = () => {
       showToast(err?.message || 'Could not generate the ticket batch.', 'error');
     } finally {
       setGenerating(false);
+    }
+  };
+
+  const handleQrSheet = async (batch: TicketBatch) => {
+    const tickets = batch.tickets || [];
+    if (tickets.length === 0) {
+      showToast('This batch has no QR codes to print.', 'error');
+      return;
+    }
+    setSheetBatchId(batch.batchId);
+    try {
+      const count = await generateQrSheetPdf({
+        tickets: tickets.map((t) => ({ ticketNumber: t.ticketNumber, qrCodeValue: t.qrCodeValue })),
+        eventTitle: batch.eventTitle,
+        tierName: batch.tierName,
+        batchId: batch.batchId,
+        label: batch.label,
+      });
+      showToast(`QR sheet ready: ${count} code(s) in one PDF.`, 'success');
+    } catch (err: any) {
+      showToast(err?.message || 'Could not build the QR sheet.', 'error');
+    } finally {
+      setSheetBatchId(null);
     }
   };
 
@@ -223,7 +248,7 @@ export const AdminBatchTickets: React.FC = () => {
           <div>
             <h1 className="font-heading font-extrabold text-xl text-white">Batch Ticket Generator</h1>
             <p className="text-xs text-gray-500">
-              Issue a block of unassigned passes in one go and download them as CSV or Excel.
+              Issue a block of unassigned passes in one go, then download a QR sheet PDF (codes only, no links).
             </p>
           </div>
         </div>
@@ -332,6 +357,14 @@ export const AdminBatchTickets: React.FC = () => {
             </div>
             <div className="flex flex-wrap gap-2">
               <button
+                onClick={() => void handleQrSheet(lastBatch)}
+                disabled={sheetBatchId === lastBatch.batchId}
+                className="px-3 py-2 rounded-xl bg-[#D4AF37] text-black text-xs font-bold flex items-center gap-2 disabled:opacity-60"
+              >
+                <QrCode className="w-3.5 h-3.5" />
+                <span>{sheetBatchId === lastBatch.batchId ? 'Building sheet…' : 'QR Sheet (PDF)'}</span>
+              </button>
+              <button
                 onClick={() => handleExport(lastBatch, 'csv')}
                 className="px-3 py-2 rounded-xl bg-[#1C1C1C] border border-white/10 text-xs font-semibold text-white flex items-center gap-2"
               >
@@ -363,7 +396,7 @@ export const AdminBatchTickets: React.FC = () => {
                   <th className="p-3">#</th>
                   <th className="p-3">Ticket Number</th>
                   <th className="p-3">Tier</th>
-                  <th className="p-3">Pass Link</th>
+                  <th className="p-3">Ticket</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
@@ -372,16 +405,7 @@ export const AdminBatchTickets: React.FC = () => {
                     <td className="p-3 text-gray-500">{idx + 1}</td>
                     <td className="p-3 font-mono text-[#D4AF37] font-bold">{t.ticketNumber}</td>
                     <td className="p-3">{t.tierName}</td>
-                    <td className="p-3">
-                      <a
-                        href={t.passUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[#D4AF37] underline break-all"
-                      >
-                        {t.passUrl}
-                      </a>
-                    </td>
+                    <td className="p-3 font-mono text-[#D4AF37] break-all">{t.id}</td>
                   </tr>
                 ))}
               </tbody>
@@ -456,6 +480,14 @@ export const AdminBatchTickets: React.FC = () => {
                       </td>
                       <td className="p-3">
                         <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            onClick={() => void handleQrSheet(batch)}
+                            disabled={batch.status === 'deleted' || sheetBatchId === batch.batchId}
+                            title="Download QR sheet PDF"
+                            className="px-2.5 py-1.5 rounded-lg bg-[#D4AF37] text-black text-[10px] font-bold disabled:opacity-40"
+                          >
+                            {sheetBatchId === batch.batchId ? '…' : 'QR'}
+                          </button>
                           <button
                             onClick={() => handleExport(batch, 'csv')}
                             disabled={batch.status === 'deleted'}
